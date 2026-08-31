@@ -16,10 +16,9 @@ own `ttsim-riscv64` (`--tt-device`) take.
 | Path | Contents |
 |---|---|
 | `ttsim_bm/` | The adapter: SimBricks PCIe protocol ⟷ `libttsim_*` ABI. Builds `simb_ttsim_bm`. |
-| `ttsim_sys_py/` | `simbricks.components.tenstorrent.system` — the hardware description. |
+| `ttsim_sys_py/` | `simbricks.components.tenstorrent.system` — the hardware description, and the guest image layers (tt-kmd, TT-Metalium / ttnn / PyTorch). |
 | `ttsim_sim_bm_py/` | `simbricks.components.tenstorrent.simulation.behavioral` — the simulator class. |
 | `conda-recipes/` | Three packages: `…-sys-py`, `…-sim-bm-py`, `…-sim-bm-bin`. |
-| `image/` | Guest image provisioning: tt-kmd, then TT-Metalium / ttnn / PyTorch. |
 | `tests/` | Host-side probe (no guest needed) and the QEMU experiment scripts. |
 | `perf/` | Where `libttsim`'s time goes, and a prototype for the idle path. |
 
@@ -84,12 +83,11 @@ commands without needing an image.
 
 `tests/ttsim_kmd.py` is the functional gate for the Tenstorrent stack: it boots a
 guest that binds the device with Tenstorrent's real kernel driver (tt-kmd) and
-checks that `/dev/tenstorrent/0` appears. Build its image once first:
+checks that `/dev/tenstorrent/0` appears. The image is described by the
+experiment script and built by the run itself (see [Guest images](#guest-images)),
+so there is nothing to prepare:
 
 ```bash
-./image/build-tt-kernel.sh                     # -> image/kernel-out/
-./image/build-tt-image.sh -b /global_input/images/base/base \
-    -n tenstorrent -s provision-tt-kernel.sh -B
 rm -rf out
 simbricks-run --verbose --force --global-input-dir /global_input tests/ttsim_kmd.py
 ```
@@ -113,11 +111,10 @@ in about 103 s. See [Synchronized runs](#synchronized-runs).
 actually executes on the simulated accelerator. In the guest, `ttnn` converts the
 torch tensors, TT-Metalium JIT-compiles the Tensix kernels and pushes them over
 PCIe through UMD and tt-kmd, and the result is read back and compared against
-torch's own CPU matmul. It needs the tt-metal image, layered on the tt-kmd one:
+torch's own CPU matmul. Its image adds the TT-Metalium layer on top of the same
+tt-kmd layer, so a run after `ttsim_kmd.py` builds only the difference:
 
 ```bash
-./image/build-tt-image.sh -b /global_input/images/tenstorrent/tenstorrent \
-    -n tt-metal -s provision-tt-metal.sh -B
 rm -rf out   # --force re-uses the run id but does not clear it; see below
 simbricks-run --verbose --force --global-input-dir /global_input tests/ttsim_matmul.py
 ```
@@ -242,29 +239,10 @@ synchronized as the mode for short, targeted timing questions.
 
 ## Guest kernel
 
-**tt-kmd does not build against the stock SimBricks kernel**, whose config has
-neither `CONFIG_HWMON` nor `CONFIG_DMA_SHARED_BUFFER`, so `modpost` fails on
-`hwmon_device_register_with_info`, `dma_buf_export` and `dma_buf_move_notify`.
-
-The obvious workaround — install the distro `linux-generic` kernel — is the wrong
-trade. SimBricks ships a trimmed, no-initrd kernel *precisely* to keep boot
-short, and boot length is the dominant cost of a synchronized run. Measured
-unsynchronized, to the point where tt-kmd binds the device:
-
-| Kernel | Guest time to bind tt-kmd |
-|---|---|
-| distro `linux-generic` + initrd | 12.40 s |
-| SimBricks custom `5.15.93-tt` | **2.31 s** |
-
-That 5.4x is what a synchronized run pays for, since the device has to simulate
-every guest second at ~88 s of wall time. (The absolute figure differs under
-synchronization — `-icount` charges virtual time per instruction rather than
-tracking wall time, so the same boot lands at 0.59 s — but the ratio between
-kernels is what matters, and only the custom-kernel case has been measured
-synchronized: 103 s end to end.)
-
-So instead of changing kernels, `image/build-tt-kernel.sh` rebuilds the SimBricks
-kernel with three options added (`image/kernel-tt.config`):
+**tt-kmd needs `CONFIG_HWMON` and `CONFIG_DMA_SHARED_BUFFER`**, without which
+`modpost` fails on `hwmon_device_register_with_info`, `dma_buf_export` and
+`dma_buf_move_notify`. The SimBricks base kernel now carries them, so the driver
+builds against the kernel the image already has:
 
 | Option | For |
 |---|---|
@@ -272,50 +250,78 @@ kernel with three options added (`image/kernel-tt.config`):
 | `CONFIG_SYNC_FILE=y` | the only user-selectable option that `select`s `CONFIG_DMA_SHARED_BUFFER`, which has no prompt of its own |
 | `CONFIG_DMABUF_MOVE_NOTIFY=y` | `dma_buf_move_notify()`, which tt-kmd calls to revoke exported mappings |
 
-It mirrors `image-builder/kernel/build-kernel.sh` — same source, same gem5 timer
-patch, same base config — and merges the fragment over the top rather than
-forking the pinned config. `CONFIG_LOCALVERSION="-tt"` keeps it distinguishable
-from the stock 5.15.93. The build asserts `CONFIG_DMA_SHARED_BUFFER` actually
-ended up `=y`, because reaching it only through `select` means an upstream
-Kconfig change would otherwise go unnoticed until modpost, inside a guest,
-twenty minutes later.
+This is what lets the images stay on the stock kernel. The obvious alternative —
+install the distro `linux-generic` kernel, which enables both — is the wrong
+trade: SimBricks ships a trimmed, no-initrd kernel *precisely* to keep boot
+short, and boot length is the dominant cost of a synchronized run. Measured
+unsynchronized, to the point where tt-kmd binds the device:
+
+| Kernel | Guest time to bind tt-kmd |
+|---|---|
+| distro `linux-generic` + initrd | 12.40 s |
+| SimBricks kernel `5.15.93` | **2.31 s** |
+
+(Measured on `5.15.93-tt`, a local rebuild of the same kernel with those options
+added, from before they landed in the base image's config.)
+
+That 5.4x is what a synchronized run pays for, since the device has to simulate
+every guest second at ~88 s of wall time. (The absolute figure differs under
+synchronization — `-icount` charges virtual time per instruction rather than
+tracking wall time, so the same boot lands at 0.59 s — but the ratio between
+kernels is what matters, and only the SimBricks-kernel case has been measured
+synchronized: 103 s end to end.)
+
+Nothing here installs a kernel, so the image needs no initrd either: `QemuSim`
+pulls the `vmlinuz` out of the built image during prepare, and that kernel mounts
+root on its own.
 
 ## Guest images
 
-Built in sequence by `image/build-tt-image.sh`, which boots an image, provisions
-it over SSH, and writes `<name>` and `boot/vmlinuz` (plus `boot/initrd`, only if
-the kernel needs one) into `/global_input/images/<name>/`.
+The experiment script says what the image contains; SimBricks builds it as part
+of the run. The layers are the base image plus a list of changes, applied offline
+by `virt-customize` — no VM is booted — and the result is cached by content, so
+only the first run pays for a build. A later run resumes from the longest run of
+layers already cached, so appending or changing the last layer costs only that
+layer. Everything before it has to match exactly, `disk_size` included: the
+tt-metal image is grown to fit the stack, so it shares nothing with the tt-kmd
+image `ttsim_kmd.py` builds.
+The runner needs the `simbricks-imagebuild-guestfs` package, plus
+`libguestfs-tools` and `qemu-utils`; pass `--image-cache-dir DIR` to
+`simbricks-run` for the cache to survive between runs, and
+`--image-cache-size 200G` to bound it.
 
-```bash
-./image/build-tt-kernel.sh                     # -> image/kernel-out/
-./image/build-tt-image.sh -b /global_input/images/base/base \
-    -n tenstorrent -s provision-tt-kernel.sh -B
-./image/build-tt-image.sh -b /global_input/images/tenstorrent/tenstorrent \
-    -n tt-metal -s provision-tt-metal.sh -B
+`simbricks/components/tenstorrent/system/image.py` provides the layers, and the
+guest-side scripts they run ship in the package next to it:
+
+| Helper | Adds | Needed by |
+|---|---|---|
+| `add_tt_kmd(image)` | tt-kmd, built against the image's kernel, autoloaded, with its udev rule | `TenstorrentLinuxHost` |
+| `add_tt_metal(image)` | ttnn, TT-Metalium, the sfpi toolchain, PyTorch (CPU), the matmul demo | `TenstorrentMetalHost` |
+| `add_tt_stack(image)` | both | `tests/ttsim_matmul.py` |
+
+```python
+from simbricks.imagebuild.guestfs import GuestfsImage
+from simbricks.components.tenstorrent.system import image as tt_image
+
+image = GuestfsImage(system, disk_images.DistroDiskImage(system, name="base"))
+tt_image.add_tt_kmd(image)          # or add_tt_stack(image) for the full stack
+host.add_disk(image)
 ```
 
-| Image | Built from | Provisioner | Adds |
-|---|---|---|---|
-| `tenstorrent` | `base` | `provision-tt-kernel.sh` | custom kernel `5.15.93-tt`, tt-kmd |
-| `tt-metal` | `tenstorrent` | `provision-tt-metal.sh` | ttnn, TT-Metalium, sfpi, PyTorch |
+The versions that go into the image (`TT_KMD_REF`, `TTNN_VERSION`,
+`TORCH_VERSION`) are keyword arguments with pinned defaults, and both test
+scripts also read them from the environment. They are baked into the layer
+script's text, so changing one changes that layer's hash and rebuilds from the
+last layer that still matches rather than from the base.
 
-`provision-tt-guest.sh` is the older distro-kernel provisioner, kept as a
-fallback if you cannot build a kernel; images it produces need `QemuSim.initrd`,
-which the experiment scripts set only when an initrd was actually extracted.
-
-`-B` makes a qcow2 overlay instead of copying the base image, so only the delta
-is stored (~600 MiB and ~2.5 GiB respectively). The result then depends on the
-image below it staying put; drop `-B` for standalone images if you have the disk.
-Note that ttnn's wheel deliberately ships *without* the sfpi RISC-V toolchain (it
-is fetched at install time), so the provisioner fetches it into the image — there
-is no network inside a SimBricks run, and tt-metal compiles its kernels on first
-use.
-
-This drives QEMU directly rather than going through `image-builder`/packer:
-packer's SSH step times out against this base image in this container, while the
-same credentials work fine over a plain forwarded port. `image/install-tt-kmd.sh`
-is kept for use as an `image-builder` component stage (`EXTRA_SCRIPTS=`) if you
-have that path working.
+`add_tt_metal` also grows the image to 16 GiB before any layer runs. Not because
+the stack needs it — torch, ttnn and the toolchain add ~1.6 GiB to a base image
+with 6.5 GiB free — but for pip's peak while unpacking wheels and for the JIT
+kernel cache tt-metal writes at run time, where the guest cannot ask for more.
+A sparse qcow2 costs nothing for space it does not use. Note that
+ttnn's wheel deliberately ships *without* the sfpi RISC-V toolchain (it is
+fetched at install time), so the layer fetches it into the image — there is no
+network inside a SimBricks run, and tt-metal compiles its kernels on first use.
 
 ## How it works
 
@@ -340,6 +346,14 @@ chip-agnostic:
 The chip advertises **no interrupts** (`interrupt_pin = 0`, no capability list,
 no MSI/MSI-X), so the adapter never sends an interrupt message; guest software
 polls.
+
+The one capability the guest does see is a PCI Express capability, synthesized
+by the host simulator rather than by the model: `TenstorrentAccel` sets the
+`pcie` component parameter (on by default), which QEMU turns into
+`-device simbricks-pci,...,pcie=on`, so the device enumerates as a PCI Express
+endpoint like the real card. The SimBricks PCIe intro cannot carry
+capabilities, so the contents describe the emulated slot, not the chip. Pass
+`pcie=False` to present it as a conventional PCI device.
 
 ### The two invariants in `ttsim_bm.cc`
 
@@ -447,21 +461,21 @@ do not present results as cycle-accurate.
 - The adapter prints a progress line every `--progress-secs` seconds (10 by
   default) with the current clock rate and MMIO/DMA rates, and a summary at
   exit. On runs this long, "stuck or just slow?" is otherwise unanswerable.
-- **A guest can die mid-provision and take the reason with it.** One
-  `provision-tt-metal.sh` run lost its ssh connection during `apt-get install`
-  and did not reproduce. `build-tt-image.sh` now copies the guest console to
-  `$SERIAL_LOG_DIR/build-<name>-serial.log` and prints its tail when a build
-  fails, because an ssh session that dies says nothing about the panic or OOM
-  that killed it.
+- **Image builds run offline, in an appliance, not in a booted guest.**
+  `virt-customize` chroots into the image and runs the layer scripts there, so a
+  failing layer fails the run with its own output rather than losing it with a
+  dying ssh session — which is how the earlier SSH-driven builder lost one
+  tt-metal provisioning run for good. Pass `--verbose` to `simbricks-run` to see
+  the build commands.
 - **`simbricks-run --force` does not clear the previous output directory.** It
   re-uses the same run id and then fails in `prepare()` with
   `FileExistsError: ... out/<experiment>/<n>/global_input`. Remove `out/` between
   runs.
 - **Guest CPU features are not optional here.** `libtt_metal.so` needs AVX2, and
   the default `qemu64` CPU model has no AVX at all — importing `ttnn` on it dies
-  with SIGILL. `QemuSim` uses `-cpu Skylake-Server`, and
-  `image/build-tt-image.sh` now matches it, so provisioning cannot quietly build
-  an image the experiment can't run. (The AVX-512 in `libtt_metal.so` is only
+  with SIGILL. `QemuSim` uses `-cpu Skylake-Server`, which has it. The offline
+  image build sidesteps the question entirely: it runs the layers under the
+  host's own CPU, so the only thing that has to match is the run. (The AVX-512 in `libtt_metal.so` is only
   BLAKE3's runtime-dispatched backend, selected on CPUID, so it is not a
   requirement; and QEMU masks any feature TCG cannot emulate, which makes the
   dispatch safe either way.)

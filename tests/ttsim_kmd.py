@@ -24,13 +24,10 @@
 This is the functional gate for the Tenstorrent software stack: the real kernel
 driver probing the model exercises far more of the device than enumeration does.
 
-Needs the tt-kmd guest image, built once with:
-
-    ./image/build-tt-image.sh
-
-That image runs the distro kernel (the base image's trimmed 5.15.93 lacks
-CONFIG_HWMON and CONFIG_DMA_SHARED_BUFFER, which tt-kmd needs), and the distro
-kernel is modular, hence the explicit initrd below.
+The image is built by the run itself: the SimBricks base image plus a layer
+that compiles tt-kmd against the kernel already in it. The runner needs the
+simbricks-imagebuild-guestfs package; built images are cached, so only the first
+run pays for the build.
 
 Run with:
 
@@ -46,7 +43,9 @@ import os
 
 from simbricks.components.qemu.simulation import qemu as qemu_sim
 from simbricks.components.tenstorrent.simulation.behavioral import ttsim as tt_bm
+from simbricks.components.tenstorrent.system import image as tt_image
 from simbricks.components.tenstorrent.system import ttsim as tt_sys
+from simbricks.imagebuild.guestfs import GuestfsImage
 from simbricks.orchestration.helpers import instantiation as inst_helpers
 from simbricks.orchestration.helpers import simulation as sim_helpers
 from simbricks.orchestration.simulation import base as sim_base
@@ -70,11 +69,10 @@ TTSIM_LIB = os.environ.get(
         )
     ),
 )
-IMAGE = os.environ.get("TTSIM_IMAGE", "tenstorrent")
-GLOBAL_INPUT = os.environ.get("TTSIM_GLOBAL_INPUT", "/global_input")
-INITRD = os.environ.get(
-    "TTSIM_INITRD", os.path.join(GLOBAL_INPUT, "images", IMAGE, "boot", "initrd")
-)
+#: Image the layers are built on, under the run's global input directory.
+BASE_IMAGE = os.environ.get("TTSIM_BASE_IMAGE", "base")
+#: tt-kmd revision to build into the image.
+TT_KMD_REF = os.environ.get("TT_KMD_REF", tt_image.TT_KMD_REF)
 
 
 def make_instantiation():
@@ -85,7 +83,9 @@ def make_instantiation():
     host.memory = 4096
     host.cores = 2
     host.cpu_freq = "3GHz"
-    host.add_disk(disk_images.DistroDiskImage(system, name=IMAGE))
+    image = GuestfsImage(system, disk_images.DistroDiskImage(system, name=BASE_IMAGE))
+    tt_image.add_tt_kmd(image, ref=TT_KMD_REF)
+    host.add_disk(image)
     host.add_disk(disk_images.LinuxConfigDiskImage(system, host))
     host.add_app(tt_sys.TenstorrentKmdApp(host))
 
@@ -106,14 +106,11 @@ def make_instantiation():
     # wait on -- it then falls straight through to cleanup and SIGINTs QEMU
     # mid-boot, reporting success.
     host_sim.wait_terminate = True
-    # Only the distro kernel needs one -- it is modular and cannot mount root
-    # without it. The SimBricks custom kernel (image/build-tt-kernel.sh) builds
-    # everything in, and build-tt-image.sh then extracts no initrd at all. That
-    # is not just tidiness: it is a large part of why it reaches the payload in
-    # ~1 s of guest time instead of ~12, which is what a synchronized run pays
-    # for.
-    if os.path.exists(INITRD):
-        host_sim.initrd = INITRD
+    # No initrd and no kernel path: QemuSim takes the vmlinuz out of the image
+    # during prepare, and the base image's kernel mounts root without an initrd
+    # -- a large part of why it reaches the payload in ~1 s of guest time
+    # instead of the ~12 a modular distro kernel takes, which is what a
+    # synchronized run pays for.
 
     dev_sim = tt_bm.TTSimDevSim(simulation, lib_path=TTSIM_LIB)
     dev_sim.name = "ttsim"

@@ -68,14 +68,14 @@ DEVICE = f"{tt_sys.TT_PCI_DEVICE_ID_WORMHOLE:04x}"
 def make_instantiation():
     system = sys_base.System()
 
-    host = tt_sys.TenstorrentVfioHost(system, chip="wh")
+    host = tt_sys.TenstorrentVfioHost(system)
     host.name = "host"
     host.memory = 2048
     host.cores = 1
     host.cpu_freq = "3GHz"
     host.add_disk(disk_images.DistroDiskImage(system, name=BASE_IMAGE))
     host.add_disk(disk_images.LinuxConfigDiskImage(system, host))
-    host.add_app(tt_sys.TenstorrentEnumerateApp(host, chip="wh"))
+    host.add_app(tt_sys.TenstorrentEnumerateApp(host))
 
     accel = tt_sys.TenstorrentAccel(system, chip="wh")
     accel.name = "ttsim"

@@ -3,9 +3,11 @@
 # Copyright 2026 SimBricks
 # SPDX-License-Identifier: MIT
 #
-# Guest-side provisioning for the TT-Metalium / ttnn / PyTorch stack. Runs as
-# root inside the VM; driven by image/build-tt-image.sh. Layers on top of an
-# image that provision-tt-guest.sh has already prepared (distro kernel + tt-kmd).
+# Install the TT-Metalium / ttnn / PyTorch stack into a guest image, on top of
+# the layers tt-kmd.sh added.
+#
+# Runs as root inside the image being built; an image layer, not a boot-time
+# step. See simbricks/components/tenstorrent/system/image.py.
 #
 # Installs, in the guest:
 #
@@ -29,8 +31,8 @@ TORCH_VERSION="${TORCH_VERSION:-2.5.1}"
 apt-get update
 apt-get install -y --no-install-recommends python3-pip python3-venv ca-certificates curl xz-utils
 
-# --no-cache-dir throughout: the guest root filesystem is only 8 GiB and pip's
-# cache would otherwise hold a second copy of every wheel.
+# --no-cache-dir throughout: pip's cache would otherwise leave a second copy of
+# every wheel in the image, and these are large.
 python3 -m pip install --no-cache-dir --upgrade pip
 
 # CPU-only torch. The default PyPI wheel drags in the bundled CUDA runtime,
@@ -78,7 +80,7 @@ SFPI_GCC=$(echo "$TT_METAL_HOME"/runtime/sfpi/compiler/bin/riscv*-gcc)
 
 # One place that defines the environment, sourced both by the SimBricks app and
 # by an interactive shell, so a manual debugging session matches the run.
-cat > /etc/profile.d/tt-metal.sh <<EOF
+cat > /etc/profile.d/tt-metal.sh <<PROFILE
 export TT_METAL_HOME=$TT_METAL_HOME
 export ARCH_NAME=wormhole_b0
 # Slow dispatch: ttsim documents fast dispatch as not sufficiently tested.
@@ -86,10 +88,8 @@ export TT_METAL_SLOW_DISPATCH_MODE=1
 # ttsim does not implement SFPLOADMACRO; tt-metal has a documented opt-out.
 export TT_METAL_DISABLE_SFPLOADMACRO=1
 export PYTHONUNBUFFERED=1
-EOF
+PROFILE
 chmod 644 /etc/profile.d/tt-metal.sh
-
-install -D -m 755 "$(dirname "$0")/tt_matmul_demo.py" /usr/local/bin/tt_matmul_demo.py
 
 # UMD maps its host-visible scratch memory ("sysmem") out of a 1 GiB hugepage
 # and finds it by scanning /proc/mounts for a hugetlbfs mount of that page size;
@@ -103,16 +103,16 @@ mkdir -p /dev/hugepages-1G
 
 # Import once here so a broken install shows up in the build log rather than
 # only inside a simulation run. Not fatal: there is no device attached during
-# provisioning, so an import that insists on one would fail here yet work in the
+# the build, so an import that insists on one would fail here yet work in the
 # run -- the simulation is the real test.
-TT_METAL_HOME="$TT_METAL_HOME" ARCH_NAME=wormhole_b0 python3 - <<'EOF' \
-    || echo "WARNING: importing ttnn during provisioning failed (see above)"
+TT_METAL_HOME="$TT_METAL_HOME" ARCH_NAME=wormhole_b0 python3 - <<'PYCHECK' \
+    || echo "WARNING: importing ttnn during the image build failed (see above)"
 import os
 import torch
 import ttnn
 print("torch", torch.__version__)
 print("ttnn imported from", os.path.dirname(ttnn.__file__))
-EOF
+PYCHECK
 
 echo "${TTNN_VERSION}" > /etc/ttnn.version
 echo "${SFPI_VERSION}" > /etc/sfpi.version

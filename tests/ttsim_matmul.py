@@ -25,13 +25,12 @@ The full stack runs in the guest -- ttnn, TT-Metalium (which JIT-compiles the
 Tensix kernels), UMD, and tt-kmd -- while the chip itself is libttsim behind the
 SimBricks PCIe adapter.
 
-Needs the tt-metal guest image, built once with:
-
-    ./image/build-tt-image.sh -b /global_input/images/tenstorrent/tenstorrent \\
-        -n tt-metal -s provision-tt-metal.sh -B
-
-which in turn needs the tt-kmd image that image/build-tt-image.sh builds from
-the base image.
+The image is built by the run itself: the SimBricks base image plus a tt-kmd
+layer and a TT-Metalium layer. The runner needs the simbricks-imagebuild-guestfs
+package; the built image is cached by content, so only the first run pays for it,
+and bumping TTNN_VERSION rebuilds from the tt-kmd layer rather than from the
+base. (Not from the image tests/ttsim_kmd.py built, though: this one is grown to
+fit the stack, which makes it a different image from the first byte.)
 
 Run with:
 
@@ -50,7 +49,9 @@ import os
 
 from simbricks.components.qemu.simulation import qemu as qemu_sim
 from simbricks.components.tenstorrent.simulation.behavioral import ttsim as tt_bm
+from simbricks.components.tenstorrent.system import image as tt_image
 from simbricks.components.tenstorrent.system import ttsim as tt_sys
+from simbricks.imagebuild.guestfs import GuestfsImage
 from simbricks.orchestration.helpers import instantiation as inst_helpers
 from simbricks.orchestration.helpers import simulation as sim_helpers
 from simbricks.orchestration.simulation import base as sim_base
@@ -74,11 +75,13 @@ TTSIM_LIB = os.environ.get(
         )
     ),
 )
-IMAGE = os.environ.get("TTSIM_IMAGE", "tt-metal")
-GLOBAL_INPUT = os.environ.get("TTSIM_GLOBAL_INPUT", "/global_input")
-INITRD = os.environ.get(
-    "TTSIM_INITRD", os.path.join(GLOBAL_INPUT, "images", IMAGE, "boot", "initrd")
-)
+#: Image the layers are built on, under the run's global input directory.
+BASE_IMAGE = os.environ.get("TTSIM_BASE_IMAGE", "base")
+#: What goes into the image. Changing any of these rebuilds it from the last
+#: layer that still matches, rather than from the base.
+TT_KMD_REF = os.environ.get("TT_KMD_REF", tt_image.TT_KMD_REF)
+TTNN_VERSION = os.environ.get("TTNN_VERSION", tt_image.TTNN_VERSION)
+TORCH_VERSION = os.environ.get("TORCH_VERSION", tt_image.TORCH_VERSION)
 
 #: Square matrix dimension. 32 is one Tensix tile, the smallest shape ttnn can
 #: place on the device without padding.
@@ -99,8 +102,14 @@ def make_instantiation():
     host.memory = MEMORY
     host.cores = 4
     host.cpu_freq = "3GHz"
-    host.add_disk(disk_images.DistroDiskImage(system, name=IMAGE))
+    image = GuestfsImage(system, disk_images.DistroDiskImage(system, name=BASE_IMAGE))
+    tt_image.add_tt_stack(
+        image, ref=TT_KMD_REF, ttnn_version=TTNN_VERSION, torch_version=TORCH_VERSION
+    )
+    host.add_disk(image)
     host.add_disk(disk_images.LinuxConfigDiskImage(system, host))
+    # The KMD app first, so the run log shows driver binding before the matmul.
+    host.add_app(tt_sys.TenstorrentKmdApp(host))
     host.add_app(tt_sys.TenstorrentMatmulApp(host, size=SIZE))
 
     accel = tt_sys.TenstorrentAccel(system, chip="wh")
@@ -120,10 +129,8 @@ def make_instantiation():
     # wait on -- it then falls straight through to cleanup and SIGINTs QEMU
     # mid-boot, reporting success.
     host_sim.wait_terminate = True
-    # Only needed for a modular kernel; the SimBricks custom kernel builds
-    # everything in. See the note in ttsim_kmd.py.
-    if os.path.exists(INITRD):
-        host_sim.initrd = INITRD
+    # No initrd: QemuSim pulls the vmlinuz out of the image, and that kernel
+    # mounts root on its own. See the note in ttsim_kmd.py.
 
     dev_sim = tt_bm.TTSimDevSim(simulation, lib_path=TTSIM_LIB)
     dev_sim.name = "ttsim"
