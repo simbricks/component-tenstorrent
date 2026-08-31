@@ -20,10 +20,10 @@
 # SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 from .ttsim import (
+    TT_CHIPS,
     TenstorrentAccel,
     TenstorrentLinuxHost,
     TenstorrentMetalHost,
-    TT_CHIPS,
 )
 
 __all__ = [

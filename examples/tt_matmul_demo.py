@@ -26,8 +26,8 @@ os.environ.setdefault("TT_METAL_SLOW_DISPATCH_MODE", "1")
 # ttsim does not implement SFPLOADMACRO; tt-metal has a documented opt-out.
 os.environ.setdefault("TT_METAL_DISABLE_SFPLOADMACRO", "1")
 
-import torch  # noqa: E402
-import ttnn  # noqa: E402
+import torch
+import ttnn
 
 M = int(os.environ.get("TT_DEMO_M", "32"))
 K = int(os.environ.get("TT_DEMO_K", "32"))

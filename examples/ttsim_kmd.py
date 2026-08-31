@@ -65,9 +65,11 @@ TT_KMD_REF = os.environ.get("TT_KMD_REF", tt_image.TT_KMD_REF)
 #: has to do is confirm the chardev and print one grep-able verdict.
 KMD_CHECK = [
     "ls -l /dev/tenstorrent/ 2>&1 || echo 'no /dev/tenstorrent'",
-    "if [ -e /dev/tenstorrent/0 ]; then"
-    " echo 'TTSIM KMD: PASS /dev/tenstorrent/0 present';"
-    " else echo 'TTSIM KMD: FAIL no chardev'; fi",
+    (
+        "if [ -e /dev/tenstorrent/0 ]; then"
+        " echo 'TTSIM KMD: PASS /dev/tenstorrent/0 present';"
+        " else echo 'TTSIM KMD: FAIL no chardev'; fi"
+    ),
 ]
 
 

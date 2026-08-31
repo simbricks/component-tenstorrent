@@ -55,6 +55,7 @@ TORCH_VERSION = "2.5.1"
 #: not use.
 TT_METAL_DISK_SIZE = "16G"
 
+
 def _script(name: str, env: dict[str, str]) -> str:
     """The packaged script with @env exported into it.
 
