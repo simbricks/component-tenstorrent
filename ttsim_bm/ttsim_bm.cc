@@ -26,39 +26,25 @@
  *
  * Presents libttsim.so as a SimBricks PCIe device: forwards host MMIO into
  * libttsim_pci_mem_{rd,wr}_bytes, services libttsim's DMA callbacks out of the
- * host's memory over the SimBricks D2H channel, and drives simulated time with
- * libttsim_clock.
+ * host's memory, and drives simulated time with libttsim_clock.
  *
- * ---------------------------------------------------------------------------
- * The two invariants this file exists to maintain
- * ---------------------------------------------------------------------------
+ * Two properties of libttsim shape the whole file:
  *
- * 1. libttsim is NOT reentrant. It must therefore be entered from exactly one
- *    place. PollPcie() consequently never calls into libttsim: it copies every
- *    MMIO request out of its shared-memory slot into `mmio_q` and returns. The
- *    queue is drained by DrainDeferredMmio(), which is the only caller of
- *    libttsim's MMIO entry points, and which never runs while another libttsim
- *    call is on the stack.
+ * 1. It is not reentrant, so it is entered from exactly one place. PollPcie()
+ *    never calls into it -- it copies MMIO requests into `mmio_q`, which
+ *    DrainDeferredMmio() executes later, with no libttsim call on the stack.
  *
- * 2. libttsim's DMA callbacks are SYNCHRONOUS -- they must have the bytes moved
- *    by the time they return -- while SimBricks DMA is request/completion
- *    asynchronous. DmaPumpUntil() bridges this by running a nested poll loop
- *    until the matching completion arrives. This is safe because DMA callbacks
- *    are never nested: libttsim chunks each transfer at DMA_BUFFER_SIZE (4 KiB)
- *    and issues them strictly sequentially.
+ * 2. Its DMA callbacks are synchronous, while SimBricks DMA is asynchronous.
+ *    DmaPumpUntil() bridges that with a nested poll loop. Safe because libttsim
+ *    chunks transfers at 4 KiB and issues them sequentially, so DMA callbacks
+ *    never nest. They are issued both from libttsim_clock (a NoC access to the
+ *    host window) and from an MMIO write to the BAR2 doorbell, so the pump has
+ *    to work from inside any libttsim call.
  *
- *    Note that DMA is initiated from *both* directions of control flow --- from
- *    libttsim_clock (a NoC access to the host window, ttsim/src/tile.cpp:2786)
- *    and from an MMIO write to the BAR2 doorbell (ttsim/src/libttsim.cpp:467).
- *    So the pump has to work from inside any libttsim call, not just clocking.
- *
- * A corollary that is easy to get wrong: an outgoing message slot must never be
- * held across a libttsim call. SimbricksBaseIfOutAlloc hands out ring slots in
- * order and the peer consumes them in order, so if a nested DMA allocated and
- * sent slot N+1 while we still held an unsent slot N, the peer would block on N
- * -- which we cannot send until the DMA it is waiting on completes. Deadlock.
- * Every path here therefore completes its libttsim call into a local buffer
- * first, and only then allocates the slot it sends.
+ * Corollary: an outgoing message slot must never be held across a libttsim
+ * call. Slots are consumed in ring order, so a nested DMA sending slot N+1
+ * while we hold an unsent slot N would deadlock the peer on N. Every path
+ * completes its libttsim call into a local buffer first, then allocates a slot.
  */
 
 #include "ttsim_bm.h"
@@ -67,13 +53,12 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <csignal>
 #include <cstring>
 #include <ctime>
 #include <deque>
 
 /* Must precede the extern "C" block: the SimBricks headers reach <atomic>
- * through this, and templates cannot have C linkage. nicbm.h does the same. */
+ * through this, and templates cannot have C linkage. */
 #include <simbricks/base/cxxatomicfix.h>
 
 extern "C" {
@@ -97,11 +82,8 @@ constexpr uint16_t kMaxMmioLen = 64;
  * the negotiated message size at startup; libttsim chunks at 4 KiB anyway. */
 constexpr uint32_t kMaxDmaChunkCap = 4096;
 
-/* Ceiling on one libttsim_clock() call. Keeps the count inside the uint32_t the
- * ABI takes, and bounds how long a synchronized batch can go without emitting a
- * progress line or noticing a terminated peer. At 1 clock per ns this is ~1 ms
- * of simulated time, far above the window a 500 ns sync interval produces, so
- * it does not bind in practice. */
+/* Ceiling on one libttsim_clock() call: keeps the count inside the uint32_t the
+ * ABI takes, and bounds how long a batch runs without noticing a dead peer. */
 constexpr uint64_t kMaxClocksPerCall = 1u << 20;
 
 struct LibTtsim lib;
@@ -126,28 +108,11 @@ uint32_t max_dma_chunk = kMaxDmaChunkCap;
 uint64_t bar4_size_override = 0;
 uint64_t devctrl_flags = 0;
 
-/* Statistics, printed at exit; mirrors the accel-sim example's counters. */
+/* Counters, printed at exit. */
 uint64_t stat_mmio_reads = 0, stat_mmio_writes = 0;
-/* Of the writes, how many the host posted. Posted writes cost the guest nothing
- * beyond the trap, while every read and every non-posted write stalls it for a
- * round trip -- which is what makes the batch size below matter. */
 uint64_t stat_mmio_writes_posted = 0;
 uint64_t stat_dma_reads = 0, stat_dma_writes = 0;
 uint64_t stat_clocks = 0;
-
-/* Synchronized runs go exactly as fast as their slowest component at each
- * instant, so the only thing that makes the device model worth optimizing is
- * time the *peer* spends blocked on it. From this side that shows up as its
- * complement: stretches where we have run to the deadline and have nothing left
- * to do until the peer advances. A run that is mostly `stat_wait_peer_s` is
- * QEMU-bound, and making libttsim faster buys nothing.
- *
- * Timed per blocked->running transition rather than per loop iteration: a
- * clock_gettime on every iteration would be a measurable share of one. */
-double stat_wait_peer_s = 0.0;
-bool waiting_for_peer = false;
-double wait_began = 0.0;
-double link_up_at = 0.0;
 
 double MonotonicSeconds();
 
@@ -157,7 +122,7 @@ double MonotonicSeconds();
 double progress_interval = 10.0;
 
 /** An MMIO request copied out of its shared-memory slot, awaiting a libttsim
- * call. See invariant 1 at the top of this file. */
+ * call. */
 struct MmioReq {
   bool is_read;
   bool posted;
@@ -334,8 +299,7 @@ bool PollPcie() {
     }
 
     case SIMBRICKS_PROTO_PCIE_H2D_MSG_DEVCTRL:
-      /* The chip advertises no INTx/MSI/MSI-X, so nothing acts on these bits.
-       * Latched anyway so the state is visible when debugging. */
+      /* The chip advertises no INTx/MSI/MSI-X, so nothing acts on these. */
       devctrl_flags = msg->devctrl.flags;
       break;
 
@@ -467,12 +431,9 @@ void DmaMemWrite(uint64_t paddr, const void *src, uint32_t size) {
 /******************************************************************************/
 /* MMIO */
 
-/** Execute queued MMIO against libttsim. The only place libttsim's MMIO entry
- * points are called; never runs with a libttsim call already on the stack.
- *
- * A write here can re-enter DMA (a BAR2 doorbell kicks libttsim's DMA engine
- * inline), which is why the completion slot is allocated only after the
- * libttsim call has returned -- see the deadlock note at the top of the file. */
+/** Execute queued MMIO against libttsim. A write here can re-enter DMA (a BAR2
+ * doorbell kicks libttsim's DMA engine inline), which is why the completion slot
+ * is allocated only after the libttsim call has returned. */
 void DrainDeferredMmio() {
   while (!mmio_q.empty()) {
     MmioReq r = mmio_q.front();
@@ -523,28 +484,11 @@ void DrainDeferredMmio() {
 
 /** Run a batch of libttsim clock steps and advance main_time accordingly.
  *
- * The two modes bound the batch for entirely different reasons, so they do not
- * share a knob:
- *
- * - Synchronized: SimBricks computes exactly how far ahead it is safe to run --
- *   the earlier of the next incoming message becoming due and the next sync we
- *   owe the peer. Run that whole window. Stopping short of it would only add
- *   loop iterations, because by construction nothing can need our attention
- *   before the deadline. `max_batch_clocks` deliberately does not apply here.
- *
- * - Unsynchronized: there is no horizon to respect, so the only thing bounding
- *   the batch is how long we are prepared to leave an incoming MMIO request
- *   unanswered. That is what `max_batch_clocks` is for.
- *
- * Batch size turns out to matter far less than it looks: tests/tt_clock_bench
- * measures 10.96 MHz at a batch of 1 against 11.84 MHz at a batch of a million,
- * so libttsim_clock's per-call cost is a couple of nanoseconds against ~87 ns
- * per clock step. The device model is simply slow; chopping it up is not what
- * makes it slow.
- *
- * If the deadline has already passed we run nothing and let the caller poll
- * again -- that spin is the correct synchronized behavior while waiting for the
- * peer to advance.
+ * Synchronized, the batch runs to the deadline SimBricks computes: nothing can
+ * need our attention before it, so stopping short would only add loop
+ * iterations, and `max_batch_clocks` deliberately does not apply. Unsynchronized
+ * there is no such horizon, and `max_batch_clocks` bounds how long an incoming
+ * MMIO request may go unanswered.
  *
  * A DMA inside libttsim_clock advances main_time on its own via DmaPumpUntil,
  * so the final assignment takes the later of the two rather than adding to it. */
@@ -555,20 +499,15 @@ void RunClocks() {
   if (is_sync) {
     uint64_t deadline = NextSimbricksDeadline();
     if (deadline <= main_time) {
-      /* Already at the point where SimBricks needs us. Spin and let the caller
-       * poll again; the peer has to advance before we may. */
-      if (!waiting_for_peer) {
-        waiting_for_peer = true;
-        wait_began = MonotonicSeconds();
-      }
+      /* Already at the point where SimBricks needs us; the peer has to advance
+       * before we may. Let the caller poll again. */
       return;
     }
     n = (deadline - main_time) / ps_per_clock;
     if (n == 0) {
-      /* The deadline is less than one clock step away, so there is no device
-       * work that can happen before it. Jump straight to it: returning without
-       * advancing would livelock, because nothing else moves main_time and the
-       * budget would round to zero again on every iteration. */
+      /* Less than one clock step to the deadline, so no device work can happen
+       * before it. Jump straight there: returning without advancing would
+       * livelock, since nothing else moves main_time. */
       main_time = deadline;
       return;
     }
@@ -576,15 +515,6 @@ void RunClocks() {
     n = max_batch_clocks;
   }
 
-  /* About to do real work, so any stretch of waiting on the peer ends here. */
-  if (waiting_for_peer) {
-    stat_wait_peer_s += MonotonicSeconds() - wait_began;
-    waiting_for_peer = false;
-  }
-
-  /* libttsim_clock takes a uint32_t, and an unbounded batch would also stall
-   * progress reporting and delay noticing a peer that has terminated. Far above
-   * any window a 500 ns sync interval produces, so it never binds in practice. */
   if (n > kMaxClocksPerCall) {
     n = kMaxClocksPerCall;
   }
@@ -604,38 +534,11 @@ double MonotonicSeconds() {
   return static_cast<double>(ts.tv_sec) + static_cast<double>(ts.tv_nsec) * 1e-9;
 }
 
-/** Dump a counter snapshot. Driven by SIGUSR1, which SimBricks sends to every
- * simulator every `--profile-int` seconds.
- *
- * A single total at exit is close to useless for deciding whether the device is
- * holding the simulation back: it averages in the startup window, where the peer
- * has not been launched yet and this side necessarily waits, and the shutdown
- * window, where the peer is already gone. A time series lets both ends be
- * trimmed and the steady state read off directly. */
-void DumpProfile(int /*sig*/) {
-  double now = MonotonicSeconds();
-  double waited = stat_wait_peer_s;
-  if (waiting_for_peer) {
-    waited += now - wait_began;
-  }
-  /* async-signal-safety: this is a diagnostic path in a single-threaded program
-   * whose only other work is a compute loop, so a stdio call here cannot
-   * interleave with one in progress except through the progress printer, which
-   * is rare enough to accept for a debugging aid. */
-  fprintf(stderr,
-          "ttsim_bm: PROFILE t=%.3f dev_ns=%" PRIu64 " clocks=%" PRIu64
-          " wait_peer_s=%.3f mmio=%" PRIu64 " dma=%" PRIu64 "\n",
-          link_up_at > 0.0 ? now - link_up_at : 0.0, main_time / 1000,
-          stat_clocks, waited, stat_mmio_reads + stat_mmio_writes,
-          stat_dma_reads + stat_dma_writes);
-}
-
 /** Rates since the previous call, so a stall is visible as zeros rather than as
  * a flat total. */
 void ReportProgress() {
   static double last_t = 0.0;
   static uint64_t last_clocks = 0, last_mmio = 0, last_dma = 0;
-  static double last_wait = 0.0;
 
   double now = MonotonicSeconds();
   if (last_t == 0.0) {
@@ -650,27 +553,13 @@ void ReportProgress() {
   uint64_t mmio = stat_mmio_reads + stat_mmio_writes;
   uint64_t dma = stat_dma_reads + stat_dma_writes;
 
-  /* Include the stretch currently in progress, so a device that is blocked for
-   * the whole interval reports ~100% rather than 0% until it happens to
-   * unblock. */
-  double waited = stat_wait_peer_s;
-  if (waiting_for_peer) {
-    waited += now - wait_began;
-  }
-  char wait_note[48] = "";
-  if (is_sync) {
-    snprintf(wait_note, sizeof(wait_note), ", idle waiting on peer %.0f%%",
-             100.0 * (waited - last_wait) / dt);
-  }
-
   fprintf(stderr,
           "ttsim_bm: %6.2f MHz  %8.0f mmio/s  %7.0f dma/s   "
-          "[dev %.3f ms, mmio %" PRIu64 ", dma %" PRIu64 "%s]\n",
+          "[dev %.3f ms, mmio %" PRIu64 ", dma %" PRIu64 "]\n",
           static_cast<double>(stat_clocks - last_clocks) / dt / 1e6,
           static_cast<double>(mmio - last_mmio) / dt,
           static_cast<double>(dma - last_dma) / dt,
-          static_cast<double>(main_time) / 1e9, mmio, dma, wait_note);
-  last_wait = waited;
+          static_cast<double>(main_time) / 1e9, mmio, dma);
 
   last_t = now;
   last_clocks = stat_clocks;
@@ -707,9 +596,9 @@ void RunLoop() {
 /* Setup */
 
 /** Read identity out of libttsim's config space and fill in the SimBricks
- * device intro. Config space is only read, never written: SimBricks assigns the
- * host-side BAR addresses and the adapter translates, so libttsim's internal
- * bases must stay exactly where libttsim_init put them. */
+ * device intro. Config space is only read, never written: libttsim's internal
+ * BAR bases must stay exactly where libttsim_init put them, since BarTranslate
+ * maps the host-assigned BARs onto them. */
 bool SetupIntro(struct SimbricksProtoPcieDevIntro *di) {
   uint32_t id = lib.pci_config_rd32(0, 0x00);
   uint16_t vendor_id = static_cast<uint16_t>(id & 0xFFFF);
@@ -749,9 +638,8 @@ bool SetupIntro(struct SimbricksProtoPcieDevIntro *di) {
   di->pci_subclass = static_cast<uint8_t>((class_rev >> 16) & 0xFF);
   di->pci_class = static_cast<uint8_t>((class_rev >> 24) & 0xFF);
 
-  /* The chip exposes no capability list and reports interrupt pin 0, so there
-   * is no INTx, MSI or MSI-X. Software polls; the adapter never sends an
-   * interrupt message. */
+  /* The chip exposes no capability list and reports interrupt pin 0: no INTx,
+   * MSI or MSI-X. Guest software polls. */
   di->pci_msi_nvecs = 0;
   di->pci_msix_nvecs = 0;
 
@@ -784,11 +672,9 @@ bool InitSimBricks(const char *url, struct SimbricksProtoPcieDevIntro *di) {
   pcie_params.sync_mode = p->sync ? kSimbricksBaseIfSyncRequired
                                   : kSimbricksBaseIfSyncDisabled;
   /* The url carries nanoseconds while SimbricksBaseIfParams is in picoseconds,
-   * and SimbricksParametersParse does not convert -- it hands back the raw
-   * number. The peer does convert: QEMU's simbricks-pci turns `sync-period=500`
-   * into sync messages stamped 500000 ps apart, and the orchestration documents
-   * both fields in nanoseconds. Getting this wrong is not merely a scaling
-   * error; syncing 1000x too often makes the simulation crawl. */
+   * and SimbricksParametersParse hands back the raw number. The peer does
+   * convert: QEMU's simbricks-pci turns `sync-period=500` into sync messages
+   * stamped 500000 ps apart. */
   if (p->link_latency_set) {
     pcie_params.link_latency = p->link_latency * 1000;
   }
@@ -860,8 +746,7 @@ void PrintUsage(const char *argv0) {
           "  --max-batch-clocks N   clock steps per batch (default 500)\n"
           "  --bar4-size N          override BAR4 size in bytes\n"
           "  --progress-secs N      progress line interval, 0 to disable"
-          " (default 10)\n"
-          "  --selftest             drive libttsim directly, no SimBricks\n",
+          " (default 10)\n",
           argv0);
 }
 
@@ -870,7 +755,6 @@ struct Options {
   const char *lib_path = nullptr;
   uint64_t start_tick = 0;
   uint64_t clock_freq_mhz = 1000;
-  bool selftest = false;
 };
 
 bool ParseOptions(int argc, char *argv[], struct Options *o) {
@@ -887,11 +771,6 @@ bool ParseOptions(int argc, char *argv[], struct Options *o) {
         return false;
       }
       positional++;
-      continue;
-    }
-
-    if (strcmp(a, "--selftest") == 0) {
-      o->selftest = true;
       continue;
     }
 
@@ -922,7 +801,7 @@ bool ParseOptions(int argc, char *argv[], struct Options *o) {
     fprintf(stderr, "ttsim_bm: --lib is required\n");
     return false;
   }
-  if (!o->selftest && o->url == nullptr) {
+  if (o->url == nullptr) {
     fprintf(stderr, "ttsim_bm: a PCI parameters url is required\n");
     return false;
   }
@@ -935,26 +814,6 @@ bool ParseOptions(int argc, char *argv[], struct Options *o) {
     return false;
   }
   return true;
-}
-
-/** Drive libttsim without any SimBricks plumbing. Isolates dlopen/ABI problems
- * from protocol problems, and needs no peer to run against. */
-int RunSelfTest() {
-  struct SimbricksProtoPcieDevIntro di;
-  if (!SetupIntro(&di)) {
-    return 1;
-  }
-
-  for (uint32_t off = 0; off < 0x40; off += 4) {
-    fprintf(stderr, "  config[0x%02x] = 0x%08x\n", off,
-            lib.pci_config_rd32(0, off));
-  }
-
-  fprintf(stderr, "ttsim_bm: selftest running %u clocks\n", max_batch_clocks);
-  lib.clock(max_batch_clocks);
-
-  fprintf(stderr, "ttsim_bm: selftest ok\n");
-  return 0;
 }
 
 }  // namespace
@@ -981,56 +840,28 @@ int main(int argc, char *argv[]) {
   lib.set_pci_dma_mem_callbacks(DmaMemRead, DmaMemWrite);
   lib.init();
 
-  int ret;
-  if (opts.selftest) {
-    ret = RunSelfTest();
-  } else {
-    struct SimbricksProtoPcieDevIntro di;
-    if (!SetupIntro(&di)) {
-      return 1;
-    }
-    if (!InitSimBricks(opts.url, &di)) {
-      return 1;
-    }
-    link_up = true;
-    link_up_at = MonotonicSeconds();
-    /* SimBricks sends SIGUSR1 to every simulator every --profile-int seconds. */
-    signal(SIGUSR1, DumpProfile);
-
-    RunLoop();
-
-    if (waiting_for_peer) {
-      stat_wait_peer_s += MonotonicSeconds() - wait_began;
-      waiting_for_peer = false;
-    }
-
-    fprintf(stderr,
-            "ttsim_bm: MMIO READS = %" PRIu64 "\n"
-            "ttsim_bm: MMIO WRITES = %" PRIu64 " (%" PRIu64 " posted)\n"
-            "ttsim_bm: DMA READS = %" PRIu64 "\n"
-            "ttsim_bm: DMA WRITES = %" PRIu64 "\n"
-            "ttsim_bm: CLOCK STEPS = %" PRIu64 "\n"
-            "ttsim_bm: final time = %" PRIu64 " ps\n",
-            stat_mmio_reads, stat_mmio_writes, stat_mmio_writes_posted,
-            stat_dma_reads, stat_dma_writes, stat_clocks, main_time);
-
-    /* The number that decides whether optimizing libttsim is worth anything.
-     * A synchronized run is only as fast as whichever side is behind, so time
-     * we spend idle at the deadline is time the device was NOT holding the
-     * simulation back. Near 100% means the run is peer-bound and a faster chip
-     * model buys nothing. */
-    if (is_sync) {
-      double elapsed = MonotonicSeconds() - link_up_at;
-      fprintf(stderr,
-              "ttsim_bm: LINK TIME = %.1f s, of which idle waiting on peer"
-              " %.1f s (%.0f%%)\n",
-              elapsed, stat_wait_peer_s,
-              elapsed > 0.0 ? 100.0 * stat_wait_peer_s / elapsed : 0.0);
-    }
-    ret = 0;
+  struct SimbricksProtoPcieDevIntro di;
+  if (!SetupIntro(&di)) {
+    return 1;
   }
+  if (!InitSimBricks(opts.url, &di)) {
+    return 1;
+  }
+  link_up = true;
+
+  RunLoop();
+
+  fprintf(stderr,
+          "ttsim_bm: MMIO READS = %" PRIu64 "\n"
+          "ttsim_bm: MMIO WRITES = %" PRIu64 " (%" PRIu64 " posted)\n"
+          "ttsim_bm: DMA READS = %" PRIu64 "\n"
+          "ttsim_bm: DMA WRITES = %" PRIu64 "\n"
+          "ttsim_bm: CLOCK STEPS = %" PRIu64 "\n"
+          "ttsim_bm: final time = %" PRIu64 " ps\n",
+          stat_mmio_reads, stat_mmio_writes, stat_mmio_writes_posted,
+          stat_dma_reads, stat_dma_writes, stat_clocks, main_time);
 
   lib.exit();
   LibTtsimUnload(&lib);
-  return ret;
+  return 0;
 }

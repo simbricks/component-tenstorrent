@@ -19,28 +19,15 @@
 # TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
 # SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-# Self-contained build for the ttsim SimBricks adapter. Meant to be run from
-# inside this directory, e.g.:
-#   make -C ttsim_bm all SIMBRICKS_INC_DIR=... SIMBRICKS_LIB_DIR=...
-# The top-level Makefile drives it that way; for a bare local build, point
-# SIMBRICKS_INC_DIR/SIMBRICKS_LIB_DIR at a simbricks-lib install.
-
 PREFIX            ?= /usr/local
 CXX               ?= c++
 
 SIMBRICKS_INC_DIR ?= /usr/local/include
 SIMBRICKS_LIB_DIR ?= /usr/local/lib
 
-# Only the PCIe adapter, the URL parser and the base queue layer are needed.
-# Unlike the NIC models we deliberately do not link libnicbm/libnicif: nicbm's
-# device interface is NIC-shaped (it requires an Ethernet interface and its
-# RunMain demands both PCI and ETH parameter urls), and its asynchronous
-# DmaComplete callback is the wrong shape for libttsim's synchronous DMA. Not
-# using it also keeps boost out of the dependency set.
 TTSIM_DEPS        ?= $(SIMBRICKS_LIB_DIR)/libparser.a \
                      $(SIMBRICKS_LIB_DIR)/libpcie.a \
                      $(SIMBRICKS_LIB_DIR)/libbase.a
-# -ldl for dlopen'ing libttsim.so.
 TTSIM_LDLIBS      ?= -ldl -lpthread
 
 DEPFLAGS   = -MMD -MP
@@ -60,8 +47,6 @@ $(BIN): $(OBJS) $(TTSIM_DEPS)
 %.o: %.cc
 	$(CXX) $(DEPFLAGS) $(CPPFLAGS) $(CXXFLAGS) -c -o $@ $<
 
-# Install the already-built binary (the top Makefile sequences build -> install,
-# so this needs no build vars, only PREFIX).
 .PHONY: install-ttsim
 install-ttsim:
 	install -d $(PREFIX)/bin

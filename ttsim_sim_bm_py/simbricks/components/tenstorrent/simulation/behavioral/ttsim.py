@@ -37,10 +37,6 @@ class TTSimDevSim(pcidev.PCIDevSim):
 
     The adapter binary (`simb_ttsim_bm`) dlopens `libttsim.so` at runtime, so a
     single binary serves every chip build; `lib_path` selects which one.
-
-    Unlike `NICSim` there is no inherited `run_cmd` to extend -- `NICSim` emits
-    both a PCIe and an Ethernet parameters url, and this device has no Ethernet
-    interface -- so the command is built from scratch below.
     """
 
     def __init__(
@@ -52,11 +48,11 @@ class TTSimDevSim(pcidev.PCIDevSim):
         super().__init__(simulation=simulation, executable="simb_ttsim_bm", name=name)
         #: Path to libttsim.so, e.g. ttsim/src/_out/release_wh/libttsim.so.
         self.lib_path: str = lib_path
-        #: Device clock. 1 step of libttsim_clock is one tick of this clock; the
-        #: chip reports a 1000 MHz AICLK, so the default makes 1 step == 1 ns.
+        #: Device clock. The chip reports a 1000 MHz AICLK, so one step of
+        #: libttsim_clock is 1 ns by default.
         self.clock_freq_mhz: int = 1000
-        #: Clock steps executed per batch between SimBricks polls. Larger is
-        #: faster but coarsens how promptly MMIO is serviced.
+        #: Clock steps run between SimBricks polls. Larger is faster but
+        #: coarsens how promptly MMIO is serviced. Unsynchronized runs only.
         self.max_batch_clocks: int = 500
         #: Override BAR4's size in bytes; defaults to the chip's own value.
         self.bar4_size: int | None = None
@@ -66,9 +62,8 @@ class TTSimDevSim(pcidev.PCIDevSim):
         return 1
 
     def resreq_mem(self) -> int:
-        # libttsim reserves its DRAM up front with MAP_PRIVATE (~12 GB of
-        # address space for Wormhole), but touches it lazily, so the resident
-        # set stays far below that.
+        # libttsim reserves its DRAM up front (~12 GB of address space for
+        # Wormhole) but touches it lazily, so the RSS stays far below that.
         return 4096
 
     def toJSON(self) -> dict:

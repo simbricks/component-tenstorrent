@@ -4,7 +4,4 @@ __pycache__/
 out/
 dist/
 ttsim_bm/simb_ttsim_bm
-tests/tt_host_probe
-tests/out/
 *.egg-info/
-tests/tt_clock_bench

@@ -37,8 +37,8 @@ homepage = "https://www.simbricks.io/"
 packages = [
   { include = "simbricks" }
 ]
-# The guest-side image layer scripts and the matmul demo, which
-# simbricks/components/tenstorrent/system/image.py puts into a guest image.
+# The guest-side image layer scripts run by
+# simbricks/components/tenstorrent/system/image.py.
 include = [
   { path = "simbricks/components/tenstorrent/system/data/*", format = ["sdist", "wheel"] }
 ]

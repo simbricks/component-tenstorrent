@@ -21,24 +21,14 @@
 
 from .ttsim import (
     TenstorrentAccel,
-    TenstorrentEnumerateApp,
-    TenstorrentKmdApp,
     TenstorrentLinuxHost,
-    TenstorrentVfioHost,
-    TT_DEVICE_IDS,
-    TT_PCI_DEVICE_ID_BLACKHOLE,
-    TT_PCI_DEVICE_ID_WORMHOLE,
-    TT_PCI_VENDOR_ID,
+    TenstorrentMetalHost,
+    TT_CHIPS,
 )
 
 __all__ = [
     "TenstorrentAccel",
-    "TenstorrentEnumerateApp",
-    "TenstorrentKmdApp",
     "TenstorrentLinuxHost",
-    "TenstorrentVfioHost",
-    "TT_DEVICE_IDS",
-    "TT_PCI_DEVICE_ID_BLACKHOLE",
-    "TT_PCI_DEVICE_ID_WORMHOLE",
-    "TT_PCI_VENDOR_ID",
+    "TenstorrentMetalHost",
+    "TT_CHIPS",
 ]
