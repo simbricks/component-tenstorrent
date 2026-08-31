@@ -59,25 +59,14 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 TTSIM_LIB = os.path.normpath(
     os.path.join(_HERE, "..", "..", "ttsim/src/_out/release_wh/libttsim.so")
 )
-#: Image the layers are built on, under the run's global input directory.
-BASE_IMAGE = "base"
 
 #: Run the device and the host in lockstep. Off here: `libttsim` is a functional
 #: model, so the synchronized run costs wall-clock time without buying accuracy.
 SYNC = False
 
-#: Guest RAM in MiB, on top of which the 1 GiB hugepages are reserved.
-MEMORY = 6144
-#: Clock steps the device runs between SimBricks polls. tt-metal drives a lot of
-#: MMIO, and a request arriving mid-batch waits for the batch to finish.
-MAX_BATCH_CLOCKS = 64
-
 #: The demo workload, shipped from next to this script into the guest image.
 DEMO_SRC = os.path.join(_HERE, "tt_matmul_demo.py")
 DEMO_DST = "/usr/local/bin/tt_matmul_demo.py"
-#: Wall-clock ceiling on the demo, so a hang ends the run with a diagnosable
-#: message rather than sitting until the orchestration's own timeout fires.
-TIMEOUT_S = 7200
 
 #: Run as one shell script in the guest, so the environment the tt-metal profile
 #: script sets up carries over to the lines below it.
@@ -85,8 +74,10 @@ MATMUL_CMDS = [
     ". /etc/profile.d/tt-metal.sh",
     # `|| rc=$?` so a non-zero exit cannot abort the script under `set -e`.
     "rc=0",
-    f"timeout {TIMEOUT_S} python3 {DEMO_DST} || rc=$?",
-    f'if [ $rc -eq 124 ]; then echo "TTSIM MATMUL: FAIL timed out after {TIMEOUT_S}s"; fi',
+    # A wall-clock ceiling, so a hang ends the run with a diagnosable message
+    # rather than sitting until the orchestration's own timeout fires.
+    f"timeout 7200 python3 {DEMO_DST} || rc=$?",
+    'if [ $rc -eq 124 ]; then echo "TTSIM MATMUL: FAIL timed out after 7200s"; fi',
     'if [ $rc -ne 0 ] && [ $rc -ne 124 ]; then echo "TTSIM MATMUL: FAIL exit $rc"; fi',
 ]
 
@@ -96,10 +87,11 @@ def make_instantiation():
 
     host = tt_sys.TenstorrentMetalHost(system)
     host.name = "host"
-    host.memory = MEMORY
+    # Guest RAM in MiB, on top of which the 1 GiB hugepages are reserved.
+    host.memory = 6144
     host.cores = 4
     host.cpu_freq = "3GHz"
-    image = GuestfsImage(system, disk_images.DistroDiskImage(system, name=BASE_IMAGE))
+    image = GuestfsImage(system, disk_images.DistroDiskImage(system, name="base"))
     tt_image.add_tt_metal(image)
     image.copy_in(DEMO_SRC, DEMO_DST, mode=0o755)
     host.add_disk(image)
@@ -122,7 +114,9 @@ def make_instantiation():
 
     dev_sim = tt_bm.TTSimDevSim(simulation, lib_path=TTSIM_LIB)
     dev_sim.name = "ttsim"
-    dev_sim.max_batch_clocks = MAX_BATCH_CLOCKS
+    # Clock steps the device runs between SimBricks polls. tt-metal drives a lot
+    # of MMIO, and a request arriving mid-batch waits for the batch to finish.
+    dev_sim.max_batch_clocks = 64
     dev_sim.add(accel)
 
     if SYNC:

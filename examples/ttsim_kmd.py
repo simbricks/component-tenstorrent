@@ -54,8 +54,6 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 TTSIM_LIB = os.path.normpath(
     os.path.join(_HERE, "..", "..", "ttsim/src/_out/release_wh/libttsim.so")
 )
-#: Image the layers are built on, under the run's global input directory.
-BASE_IMAGE = "base"
 
 #: Run the device and the host in lockstep. Off here: `libttsim` is a functional
 #: model, so the synchronized run costs wall-clock time without buying accuracy.
@@ -81,7 +79,7 @@ def make_instantiation():
     host.memory = 4096
     host.cores = 2
     host.cpu_freq = "3GHz"
-    image = GuestfsImage(system, disk_images.DistroDiskImage(system, name=BASE_IMAGE))
+    image = GuestfsImage(system, disk_images.DistroDiskImage(system, name="base"))
     tt_image.add_tt_kmd(image)
     host.add_disk(image)
     host.add_disk(disk_images.LinuxConfigDiskImage(system, host))
