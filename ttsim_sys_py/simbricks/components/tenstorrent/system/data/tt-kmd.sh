@@ -31,7 +31,8 @@ apt-get install -y --no-install-recommends build-essential git pciutils kmod
 
 # The newest kernel with a build tree -- the same one the image boots, which is
 # the newest /boot/vmlinuz-* the builder extracts as the boot artifact.
-KDIR=$(ls -d /lib/modules/*/build | sort -V | tail -1)
+KDIR=$(printf '%s\n' /lib/modules/*/build | sort -V | tail -1)
+[ -d "$KDIR" ] || { echo "ERROR: no kernel build tree under /lib/modules" >&2; exit 1; }
 KVER=$(basename "$(dirname "$KDIR")")
 echo "building tt-kmd against $KVER"
 

@@ -75,7 +75,7 @@ fi
 tar -C "$TT_METAL_HOME/runtime" -xJf /tmp/sfpi.txz
 rm -f /tmp/sfpi.txz
 SFPI_GCC=$(echo "$TT_METAL_HOME"/runtime/sfpi/compiler/bin/riscv*-gcc)
-[ -x "$SFPI_GCC" ] || { echo "ERROR: no sfpi gcc under $TT_METAL_HOME/runtime/sfpi" >&2; ls -R "$TT_METAL_HOME/runtime/sfpi" | head -40 >&2; exit 1; }
+[ -x "$SFPI_GCC" ] || { echo "ERROR: no sfpi gcc under $TT_METAL_HOME/runtime/sfpi" >&2; find "$TT_METAL_HOME/runtime/sfpi" | head -40 >&2; exit 1; }
 "$SFPI_GCC" --version | head -1
 
 # One place that defines the environment, sourced both by the SimBricks app and
