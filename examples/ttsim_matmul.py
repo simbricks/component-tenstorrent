@@ -30,7 +30,7 @@ plus a tt-kmd layer and a TT-Metalium layer.
     simbricks-run --verbose --force --global-input-dir /global_input \\
         examples/ttsim_matmul.py
 
-Expect a long run either way: tt-metal compiles kernels and initializes every
+Expect a long run: tt-metal compiles kernels and initializes every
 Tensix core before the first operation dispatches.
 """
 
@@ -56,45 +56,39 @@ from simbricks.utils import base as utils_base
 #: launched from.
 _HERE = os.path.dirname(os.path.abspath(__file__))
 
-TTSIM_LIB = os.environ.get(
-    "TTSIM_LIB",
-    os.path.normpath(os.path.join(_HERE, "..", "..", "ttsim/src/_out/release_wh/libttsim.so")),
+TTSIM_LIB = os.path.normpath(
+    os.path.join(_HERE, "..", "..", "ttsim/src/_out/release_wh/libttsim.so")
 )
 #: Image the layers are built on, under the run's global input directory.
-BASE_IMAGE = os.environ.get("TTSIM_BASE_IMAGE", "base")
-#: What goes into the image. Changing any of these rebuilds it from the last
-#: layer that still matches, rather than from the base.
-TT_KMD_REF = os.environ.get("TT_KMD_REF", tt_image.TT_KMD_REF)
-TTNN_VERSION = os.environ.get("TTNN_VERSION", tt_image.TTNN_VERSION)
-TORCH_VERSION = os.environ.get("TORCH_VERSION", tt_image.TORCH_VERSION)
+BASE_IMAGE = "base"
 
-#: Square matrix dimension. 32 is one Tensix tile, the smallest shape ttnn can
-#: place on the device without padding.
-SIZE = int(os.environ.get("TTSIM_MATMUL_SIZE", "32"))
+#: Run the device and the host in lockstep. Off here: `libttsim` is a functional
+#: model, so the synchronized run costs wall-clock time without buying accuracy.
+SYNC = False
+
 #: Guest RAM in MiB, on top of which the 1 GiB hugepages are reserved.
-MEMORY = int(os.environ.get("TTSIM_MEMORY", "6144"))
+MEMORY = 6144
 #: Clock steps the device runs between SimBricks polls. tt-metal drives a lot of
 #: MMIO, and a request arriving mid-batch waits for the batch to finish.
-MAX_BATCH_CLOCKS = int(os.environ.get("TTSIM_MAX_BATCH_CLOCKS", "64"))
+MAX_BATCH_CLOCKS = 64
 
 #: The demo workload, shipped from next to this script into the guest image.
 DEMO_SRC = os.path.join(_HERE, "tt_matmul_demo.py")
 DEMO_DST = "/usr/local/bin/tt_matmul_demo.py"
 #: Wall-clock ceiling on the demo, so a hang ends the run with a diagnosable
 #: message rather than sitting until the orchestration's own timeout fires.
-TIMEOUT_S = int(os.environ.get("TTSIM_TIMEOUT_S", "7200"))
-LOG_LEVEL = os.environ.get("TT_METAL_LOGGER_LEVEL", "Info")
+TIMEOUT_S = 7200
 
-MATMUL_CMD = (
-    ". /etc/profile.d/tt-metal.sh;"
-    f" export TT_METAL_LOGGER_LEVEL={LOG_LEVEL};"
-    f" export TT_DEMO_M={SIZE} TT_DEMO_K={SIZE} TT_DEMO_N={SIZE};"
+#: Run as one shell script in the guest, so the environment the tt-metal profile
+#: script sets up carries over to the lines below it.
+MATMUL_CMDS = [
+    ". /etc/profile.d/tt-metal.sh",
     # `|| rc=$?` so a non-zero exit cannot abort the script under `set -e`.
-    " rc=0;"
-    f" timeout {TIMEOUT_S} python3 {DEMO_DST} || rc=$?;"
-    f' if [ $rc -eq 124 ]; then echo "TTSIM MATMUL: FAIL timed out after {TIMEOUT_S}s";'
-    ' elif [ $rc -ne 0 ]; then echo "TTSIM MATMUL: FAIL exit $rc"; fi'
-)
+    "rc=0",
+    f"timeout {TIMEOUT_S} python3 {DEMO_DST} || rc=$?",
+    f'if [ $rc -eq 124 ]; then echo "TTSIM MATMUL: FAIL timed out after {TIMEOUT_S}s"; fi',
+    'if [ $rc -ne 0 ] && [ $rc -ne 124 ]; then echo "TTSIM MATMUL: FAIL exit $rc"; fi',
+]
 
 
 def make_instantiation():
@@ -106,13 +100,11 @@ def make_instantiation():
     host.cores = 4
     host.cpu_freq = "3GHz"
     image = GuestfsImage(system, disk_images.DistroDiskImage(system, name=BASE_IMAGE))
-    tt_image.add_tt_metal(
-        image, ref=TT_KMD_REF, ttnn_version=TTNN_VERSION, torch_version=TORCH_VERSION
-    )
+    tt_image.add_tt_metal(image)
     image.copy_in(DEMO_SRC, DEMO_DST, mode=0o755)
     host.add_disk(image)
     host.add_disk(disk_images.LinuxConfigDiskImage(system, host))
-    host.add_app(sys_app.GenericRawCommandApplication(host, [MATMUL_CMD]))
+    host.add_app(sys_app.GenericRawCommandApplication(host, MATMUL_CMDS))
 
     accel = tt_sys.TenstorrentAccel(system, chip="wh")
     accel.name = "ttsim"
@@ -133,7 +125,7 @@ def make_instantiation():
     dev_sim.max_batch_clocks = MAX_BATCH_CLOCKS
     dev_sim.add(accel)
 
-    if os.environ.get("TTSIM_SYNC", "0") == "1":
+    if SYNC:
         sim_helpers.enable_sync_simulation(
             simulation, amount=500, ratio=utils_base.Time.Nanoseconds
         )

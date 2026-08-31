@@ -77,8 +77,9 @@ TTSIM MATMUL: PASS
 
 The device computes in bfloat16 and accumulates in a different order than torch,
 so the check is Pearson correlation against the reference — the criterion
-tt-metal's own tests use. Set `TTSIM_MATMUL_SIZE` for a larger problem; 128 (a
-4×4 grid of tiles rather than a single one) also passes.
+tt-metal's own tests use. The example uses a single 32×32 tile; edit `M`/`K`/`N`
+in `examples/tt_matmul_demo.py` for a larger problem (128, a 4×4 grid of tiles,
+also passes).
 
 Three warnings in the log are expected rather than symptoms:
 
@@ -88,9 +89,9 @@ Three warnings in the log are expected rather than symptoms:
 | `Board n150 expects 1 units, but harvest mask indicates 0` (UMD) | `ARC_GET_HARVESTING` reports nothing harvested, while a real n150 has one Tensix row fused off. |
 | `AICLK failed to settle ... Expected 500, observed 1000` (UMD) | On close UMD asks for the idle clock; the model always reports its nominal 1000 MHz. |
 
-Synchronization is off by default in both; set `TTSIM_SYNC=1` for it. Note that
-`libttsim` is a *functional*, not cycle-accurate, model, so treat any timing as
-approximate.
+Both examples run unsynchronized; set `SYNC = True` in either for a lockstep
+run. Note that `libttsim` is a *functional*, not cycle-accurate, model, so treat
+any timing as approximate.
 
 ## How it works
 

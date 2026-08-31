@@ -29,12 +29,14 @@ os.environ.setdefault("TT_METAL_DISABLE_SFPLOADMACRO", "1")
 import torch
 import ttnn
 
-M = int(os.environ.get("TT_DEMO_M", "32"))
-K = int(os.environ.get("TT_DEMO_K", "32"))
-N = int(os.environ.get("TT_DEMO_N", "32"))
+# 32 is one Tensix tile, the smallest shape ttnn can place on the device
+# without padding.
+M = 32
+K = 32
+N = 32
 # Correlation, not equality: the device computes in bfloat16 (8 mantissa bits)
 # and accumulates in a different order than torch does.
-MIN_PCC = float(os.environ.get("TT_DEMO_MIN_PCC", "0.99"))
+MIN_PCC = 0.99
 
 
 def pcc(actual: torch.Tensor, expected: torch.Tensor) -> float:

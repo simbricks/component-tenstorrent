@@ -27,8 +27,6 @@ compiles tt-kmd against the kernel already in it.
 
     simbricks-run --verbose --force --global-input-dir /global_input \\
         examples/ttsim_kmd.py
-
-Set TTSIM_SYNC=1 to run the device and the host in lockstep.
 """
 
 from __future__ import annotations
@@ -53,13 +51,15 @@ from simbricks.utils import base as utils_base
 #: launched from.
 _HERE = os.path.dirname(os.path.abspath(__file__))
 
-TTSIM_LIB = os.environ.get(
-    "TTSIM_LIB",
-    os.path.normpath(os.path.join(_HERE, "..", "..", "ttsim/src/_out/release_wh/libttsim.so")),
+TTSIM_LIB = os.path.normpath(
+    os.path.join(_HERE, "..", "..", "ttsim/src/_out/release_wh/libttsim.so")
 )
 #: Image the layers are built on, under the run's global input directory.
-BASE_IMAGE = os.environ.get("TTSIM_BASE_IMAGE", "base")
-TT_KMD_REF = os.environ.get("TT_KMD_REF", tt_image.TT_KMD_REF)
+BASE_IMAGE = "base"
+
+#: Run the device and the host in lockstep. Off here: `libttsim` is a functional
+#: model, so the synchronized run costs wall-clock time without buying accuracy.
+SYNC = False
 
 #: The driver's own probe output is already on the guest console, so all this
 #: has to do is confirm the chardev and print one grep-able verdict.
@@ -82,7 +82,7 @@ def make_instantiation():
     host.cores = 2
     host.cpu_freq = "3GHz"
     image = GuestfsImage(system, disk_images.DistroDiskImage(system, name=BASE_IMAGE))
-    tt_image.add_tt_kmd(image, ref=TT_KMD_REF)
+    tt_image.add_tt_kmd(image)
     host.add_disk(image)
     host.add_disk(disk_images.LinuxConfigDiskImage(system, host))
     host.add_app(sys_app.GenericRawCommandApplication(host, KMD_CHECK))
@@ -103,13 +103,9 @@ def make_instantiation():
 
     dev_sim = tt_bm.TTSimDevSim(simulation, lib_path=TTSIM_LIB)
     dev_sim.name = "ttsim"
-    if "TTSIM_MAX_BATCH_CLOCKS" in os.environ:
-        dev_sim.max_batch_clocks = int(os.environ["TTSIM_MAX_BATCH_CLOCKS"])
-    if "TTSIM_EXTRA_ARGS" in os.environ:
-        dev_sim.extra_args = os.environ["TTSIM_EXTRA_ARGS"]
     dev_sim.add(accel)
 
-    if os.environ.get("TTSIM_SYNC", "0") == "1":
+    if SYNC:
         sim_helpers.enable_sync_simulation(
             simulation, amount=500, ratio=utils_base.Time.Nanoseconds
         )
