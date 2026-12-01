@@ -39,7 +39,7 @@ OUTPUT_FLAG       := $(if $(OUTPUT_FOLDER),--output-folder $(OUTPUT_FOLDER))
 SIMB_CONDA_CHANNEL:= -c https://conda.simbricks.io/latest
 BASE_BUILD_CMD    := conda build $(SIMB_CONDA_CHANNEL) -m conda-recipes/conda_build_config.yaml $(OUTPUT_FLAG)
 
-TTSIM_DIR         ?= $(abspath $(CURDIR)/../ttsim)
+LIBTTSIM_DIR         ?= $(abspath $(CURDIR)/libttsim)
 TTSIM_CHIP        ?= wh
 
 .PHONY: all \
@@ -64,7 +64,8 @@ ttsim-install: ttsim-build
 # Not packaged here: the adapter dlopens whichever libttsim.so it is pointed at,
 # and upstream publishes release binaries too.
 libttsim:
-	cd $(TTSIM_DIR) && ./make.py src/_out/release_$(TTSIM_CHIP)/libttsim.so
+	mkdir -p $(LIBTTSIM_DIR) && cd $(LIBTTSIM_DIR) && rm -f libttsim.so \
+		&& curl -L -o libttsim.so https://github.com/tenstorrent/ttsim/releases/download/v1.17.0/libttsim_$(TTSIM_CHIP).so
 
 ## --- Python packages --------------------------------------------------------
 
