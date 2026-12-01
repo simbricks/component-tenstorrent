@@ -18,6 +18,7 @@ TINY_LLAMA_REVISION="${TINY_LLAMA_REVISION:-59f6f375b26bde864a6ca194a9a304457049
 TT_FORGE_REF="${TT_FORGE_REF:-1.4.0}"
 TINY_LLAMA_DEMO=/opt/tt-forge/tiny_llama_demo.py
 export HF_HOME=/opt/hf
+export PATH=$PATH:/usr/local/bin
 
 # transformers brings huggingface_hub and its `hf` command.
 PIP_BREAK_SYSTEM_PACKAGES=1 python3.12 -m pip install --no-cache-dir transformers huggingface_hub
@@ -27,7 +28,7 @@ hf download "$TINY_LLAMA_MODEL" --revision "$TINY_LLAMA_REVISION" --exclude "*.b
 
 # The demo loads the model without a revision, which offline resolves through
 # refs/main. A download by commit hash does not write that ref.
-CACHE="$HF_HOME/hub/models--${TINY_LLAMA_MODEL//\//--}"
+CACHE="$HF_HOME/hub/models--$(printf '%s' "$TINY_LLAMA_MODEL" | sed 's|/|--|g')"
 mkdir -p "$CACHE/refs"
 printf '%s' "$(ls "$CACHE/snapshots")" > "$CACHE/refs/main"
 

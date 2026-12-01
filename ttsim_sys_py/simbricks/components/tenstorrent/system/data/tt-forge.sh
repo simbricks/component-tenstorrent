@@ -12,6 +12,7 @@
 
 set -eux
 export DEBIAN_FRONTEND=noninteractive
+export PATH=$PATH:/usr/local/bin
 
 PJRT_PLUGIN_TT_VERSION="${PJRT_PLUGIN_TT_VERSION:-1.4.0}"
 
@@ -19,7 +20,9 @@ PJRT_PLUGIN_TT_VERSION="${PJRT_PLUGIN_TT_VERSION:-1.4.0}"
 
 # The wheel is built for CPython 3.12 only.
 apt-get update
-apt-get install -y --no-install-recommends python3.12 python3-pip ca-certificates
+apt-get install -y --no-install-recommends python3.12 python3-pip libpython3.12t64 ca-certificates
+apt-get remove -y python3-yaml python3-idna
+apt-get -y autoremove
 
 # Ubuntu marks the system Python as externally managed; this is a throwaway guest.
 export PIP_BREAK_SYSTEM_PACKAGES=1
