@@ -30,6 +30,9 @@
 
 The layers build against the kernel already in the base image, whose config
 carries the two options tt-kmd needs (CONFIG_HWMON, CONFIG_DMA_SHARED_BUFFER).
+
+add_tt_metal and add_tt_forge each bring their own TT-Metalium runtime, so an
+image gets one or the other.
 """
 
 from __future__ import annotations
@@ -54,6 +57,18 @@ TORCH_VERSION = "2.5.1"
 #: tt-metal writes at run time. A sparse qcow2 costs nothing for space it does
 #: not use.
 TT_METAL_DISK_SIZE = "16G"
+
+#: The TT-XLA wheel, and the tt-forge ref its demo scripts are taken from.
+#: tt-forge tags its releases with the wheel's version; keep the two in step.
+PJRT_PLUGIN_TT_VERSION = "1.4.0"
+TT_FORGE_REF = "1.4.0"
+TT_FORGE_DISK_SIZE = "24G"
+
+#: The model tiny_llama_demo.py loads (about 4 GiB of weights), and the hub
+#: commit baked into the image.
+TINY_LLAMA_MODEL = "TinyLlama/TinyLlama-1.1B-intermediate-step-1431k-3T"
+TINY_LLAMA_REVISION = "59f6f375b26bde864a6ca194a9a3044570490064"
+TINY_LLAMA_DISK_SIZE = "32G"
 
 
 def _script(name: str, env: dict[str, str]) -> str:
@@ -99,5 +114,58 @@ def add_tt_metal(
     image.run_script_str(
         "tt-metal.sh",
         _script("tt-metal.sh", {"TTNN_VERSION": ttnn_version, "TORCH_VERSION": torch_version}),
+    )
+    return image
+
+
+def add_tt_forge(
+    image: image_layers.LayeredDiskImage,
+    repo: str = TT_KMD_REPO,
+    ref: str = TT_KMD_REF,
+    plugin_version: str = PJRT_PLUGIN_TT_VERSION,
+    disk_size: str | None = TT_FORGE_DISK_SIZE,
+) -> image_layers.LayeredDiskImage:
+    """Install the TT-Forge compiler stack (TT-XLA), on top of tt-kmd.
+
+    Needs a base image with Python 3.12, and cannot be combined with
+    add_tt_metal. @disk_size as for add_tt_metal.
+    """
+    if disk_size is not None:
+        image.disk_size = disk_size
+    add_tt_kmd(image, repo=repo, ref=ref)
+    image.run_script_str(
+        "tt-forge.sh", _script("tt-forge.sh", {"PJRT_PLUGIN_TT_VERSION": plugin_version})
+    )
+    return image
+
+
+def add_tiny_llama(
+    image: image_layers.LayeredDiskImage,
+    repo: str = TT_KMD_REPO,
+    ref: str = TT_KMD_REF,
+    plugin_version: str = PJRT_PLUGIN_TT_VERSION,
+    forge_ref: str = TT_FORGE_REF,
+    model: str = TINY_LLAMA_MODEL,
+    revision: str = TINY_LLAMA_REVISION,
+    disk_size: str | None = TINY_LLAMA_DISK_SIZE,
+) -> image_layers.LayeredDiskImage:
+    """Install TT-Forge and Tenstorrent's TinyLlama demo with its model, so the
+    demo runs offline: `python "$TINY_LLAMA_DEMO"` in the guest.
+
+    @disk_size as for add_tt_metal.
+    """
+    if disk_size is not None:
+        image.disk_size = disk_size
+    add_tt_forge(image, repo=repo, ref=ref, plugin_version=plugin_version, disk_size=None)
+    image.run_script_str(
+        "tiny-llama.sh",
+        _script(
+            "tiny-llama.sh",
+            {
+                "TINY_LLAMA_MODEL": model,
+                "TINY_LLAMA_REVISION": revision,
+                "TT_FORGE_REF": forge_ref,
+            },
+        ),
     )
     return image

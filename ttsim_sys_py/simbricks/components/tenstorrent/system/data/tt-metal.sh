@@ -95,7 +95,7 @@ chmod 644 /etc/profile.d/tt-metal.sh
 # and finds it by scanning /proc/mounts for a hugetlbfs mount of that page size;
 # /dev/hugepages-1G is the conventional location. Only the mount point is made
 # here. The SimBricks payload runs as init=, so systemd never starts and a mount
-# unit would not fire -- TenstorrentMetalHost mounts it explicitly instead, and
+# unit would not fire -- TenstorrentUserspaceHost mounts it explicitly instead, and
 # the pages themselves are reserved on the kernel command line
 # (hugepagesz=1G hugepages=N), since 1 GiB of physically contiguous memory is
 # not reliably obtainable after boot.
