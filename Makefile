@@ -42,6 +42,10 @@ BASE_BUILD_CMD    := conda build $(SIMB_CONDA_CHANNEL) -m conda-recipes/conda_bu
 LIBTTSIM_DIR         ?= $(abspath $(CURDIR)/libttsim)
 TTSIM_CHIP        ?= wh
 
+tt_arch_map_wh := 0
+tt_arch_map_bh := 1
+tt_arch_lookup = $(or $(tt_arch_map_$(1)),$(error no mapping for TT_ARCH '$(1)'))
+
 .PHONY: all \
         ttsim-build ttsim-install \
         ttsim-python-develop \
@@ -54,7 +58,8 @@ TTSIM_CHIP        ?= wh
 ttsim-build:
 	$(MAKE) -C ttsim_bm all CXX="$(CXX)" \
 	    SIMBRICKS_INC_DIR="$(SIMBRICKS_INC_DIR)" \
-	    SIMBRICKS_LIB_DIR="$(SIMBRICKS_LIB_DIR)"
+	    SIMBRICKS_LIB_DIR="$(SIMBRICKS_LIB_DIR)" \
+	    TT_ARCH_VERSION="$(call tt_arch_lookup,$(TTSIM_CHIP))"
 
 ttsim-install: ttsim-build
 	$(MAKE) -C ttsim_bm install-ttsim PREFIX="$(PREFIX)"

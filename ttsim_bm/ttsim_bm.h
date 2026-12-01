@@ -50,10 +50,17 @@ struct TtsimChipInfo {
 
 #define TTSIM_PCI_VENDOR_ID 0x1E52
 
-/* BAR bases are identical across chips; only BAR4's size differs. */
+#if TT_ARCH_VERSION == 0
+#define TTSIM_BAR0_BASE 0x100000000ull
+#define TTSIM_BAR2_BASE 0xC0000000ull
+#define TTSIM_BAR4_BASE 0x800000000ull
+
+#elif TT_ARCH_VERSION == 1
 #define TTSIM_BAR0_BASE 0x100000000ull
 #define TTSIM_BAR2_BASE 0x120000000ull
 #define TTSIM_BAR4_BASE 0x800000000ull
+
+#endif
 
 /* SimBricks BAR indices. libttsim's BAR numbering (0/2/4) maps one-to-one
  * because each is a 64-bit BAR and therefore consumes two config-space slots. */
