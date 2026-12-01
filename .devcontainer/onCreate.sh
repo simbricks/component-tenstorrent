@@ -3,6 +3,7 @@
 set -euo pipefail
 sudo apt-get update && sudo apt-get install -y --no-install-recommends \
         libguestfs-tools \
+        isc-dhcp-client \
         linux-image-generic \
         xorriso \
         make \
