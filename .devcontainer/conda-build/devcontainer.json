@@ -8,5 +8,9 @@
 			]
 		}
 	},
-	"remoteUser": "simbricks"
+	"remoteUser": "simbricks",
+	"remoteEnv": {
+		"PATH": "${containerEnv:PATH}:${containerWorkspaceFolder}/ttsim_bm"
+	},
+	"onCreateCommand": "./.devcontainer/onCreate.sh"
 }
