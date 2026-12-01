@@ -23,12 +23,12 @@ from .ttsim import (
     TT_CHIPS,
     TenstorrentAccel,
     TenstorrentLinuxHost,
-    TenstorrentMetalHost,
+    TenstorrentUserspaceHost,
 )
 
 __all__ = [
     "TenstorrentAccel",
     "TenstorrentLinuxHost",
-    "TenstorrentMetalHost",
+    "TenstorrentUserspaceHost",
     "TT_CHIPS",
 ]

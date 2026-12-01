@@ -78,8 +78,8 @@ class TenstorrentLinuxHost(TenstorrentHost):
         ]
 
 
-class TenstorrentMetalHost(TenstorrentLinuxHost):
-    """Linux host that can run the TT-Metalium user-mode stack (ttnn / PyTorch).
+class TenstorrentUserspaceHost(TenstorrentLinuxHost):
+    """Linux host that can run the TT-Metalium user-mode stack (ttnn / tt-forge / PyTorch).
 
     UMD maps its host-visible scratch memory ("sysmem") out of a 1 GiB hugepage;
     its only alternative needs an IOMMU this platform does not have. Contiguous

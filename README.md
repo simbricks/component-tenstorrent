@@ -156,7 +156,7 @@ computes, since nothing can need its attention before then.
   so the driver builds against the kernel the image already has.
 - **UMD needs a 1 GiB hugepage in the guest.** It maps its host-visible scratch
   memory out of one and locates it by scanning `/proc/mounts`; the alternative
-  it offers requires an IOMMU this platform does not have. `TenstorrentMetalHost`
+  it offers requires an IOMMU this platform does not have. `TenstorrentUserspaceHost`
   reserves the pages on the kernel command line and mounts `/dev/hugepages-1G`.
 - **`libtt_metal.so` needs AVX2**, and QEMU's default `qemu64` CPU has no AVX at
   all — importing `ttnn` on it dies with SIGILL. `QemuSim` uses

@@ -85,7 +85,7 @@ MATMUL_CMDS = [
 def make_instantiation():
     system = sys_base.System()
 
-    host = tt_sys.TenstorrentMetalHost(system)
+    host = tt_sys.TenstorrentUserspaceHost(system)
     host.name = "host"
     # Guest RAM in MiB, on top of which the 1 GiB hugepages are reserved.
     host.memory = 6144
