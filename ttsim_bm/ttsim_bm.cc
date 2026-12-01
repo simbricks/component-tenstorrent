@@ -91,7 +91,6 @@ const struct TtsimChipInfo *chip;
 
 struct SimbricksPcieIf pcie_if;
 struct SimbricksBaseIfSHMPool shm_pool;
-struct SimbricksBaseIfParams pcie_params;
 
 /** Current simulation time, in picoseconds. */
 uint64_t main_time = 0;
@@ -653,48 +652,9 @@ bool SetupIntro(struct SimbricksProtoPcieDevIntro *di) {
 }
 
 bool InitSimBricks(const char *url, struct SimbricksProtoPcieDevIntro *di) {
-  struct SimbricksAdapterParams *p = SimbricksParametersParse(url);
-  if (p == nullptr) {
-    fprintf(stderr, "ttsim_bm: failed to parse parameters url '%s'\n", url);
-    return false;
-  }
-  if (!p->listen) {
-    fprintf(stderr, "ttsim_bm: device must listen, got a connect url\n");
-    return false;
-  }
-  if (p->shm_path == nullptr) {
-    fprintf(stderr, "ttsim_bm: listen url is missing the shm path\n");
-    return false;
-  }
-
-  SimbricksPcieIfDefaultParams(&pcie_params);
-  pcie_params.sock_path = p->socket_path;
-  pcie_params.sync_mode = p->sync ? kSimbricksBaseIfSyncRequired
-                                  : kSimbricksBaseIfSyncDisabled;
-  /* The url carries nanoseconds while SimbricksBaseIfParams is in picoseconds,
-   * and SimbricksParametersParse hands back the raw number. The peer does
-   * convert: QEMU's simbricks-pci turns `sync-period=500` into sync messages
-   * stamped 500000 ps apart. */
-  if (p->link_latency_set) {
-    pcie_params.link_latency = p->link_latency * 1000;
-  }
-  if (p->sync_interval_set) {
-    pcie_params.sync_interval = p->sync_interval * 1000;
-  }
-
-  if (SimbricksBaseIfSHMPoolCreate(&shm_pool, p->shm_path,
-                                   SimbricksBaseIfSHMSize(&pcie_params)) != 0) {
-    perror("ttsim_bm: SimbricksBaseIfSHMPoolCreate failed");
-    return false;
-  }
-  if (SimbricksBaseIfInit(&pcie_if.base, &pcie_params) != 0) {
-    perror("ttsim_bm: SimbricksBaseIfInit failed");
-    return false;
-  }
-  if (SimbricksBaseIfListen(&pcie_if.base, &shm_pool) != 0) {
-    perror("ttsim_bm: SimbricksBaseIfListen failed");
-    return false;
-  }
+  /* SimbricksParametersEstablish starts from the params already in the base
+   * interface and overrides them with what the url specifies. */
+  SimbricksPcieIfDefaultParams(&pcie_if.base.params);
 
   struct SimbricksProtoPcieHostIntro host_intro;
   struct SimBricksBaseIfEstablishData estd;
@@ -705,8 +665,9 @@ bool InitSimBricks(const char *url, struct SimbricksProtoPcieDevIntro *di) {
   estd.rx_intro = &host_intro;
   estd.rx_intro_len = sizeof(host_intro);
 
-  if (SimBricksBaseIfEstablish(&estd, 1) != 0) {
-    fprintf(stderr, "ttsim_bm: SimBricksBaseIfEstablish failed\n");
+  if (SimbricksParametersEstablish(&estd, &url, 1, &shm_pool, nullptr) != 0) {
+    fprintf(stderr, "ttsim_bm: SimbricksParametersEstablish failed for '%s'\n",
+            url);
     return false;
   }
 
@@ -722,10 +683,8 @@ bool InitSimBricks(const char *url, struct SimbricksProtoPcieDevIntro *di) {
   fprintf(stderr,
           "ttsim_bm: link up (sync=%s, latency=%" PRIu64
           " ps, sync_interval=%" PRIu64 " ps, max dma chunk=%u B)\n",
-          is_sync ? "on" : "off", pcie_params.link_latency,
-          pcie_params.sync_interval, max_dma_chunk);
-
-  SimbricksParametersFree(p);
+          is_sync ? "on" : "off", pcie_if.base.params.link_latency,
+          pcie_if.base.params.sync_interval, max_dma_chunk);
   return true;
 }
 
