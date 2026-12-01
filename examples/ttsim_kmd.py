@@ -79,7 +79,7 @@ def make_instantiation():
     host.memory = 4096
     host.cores = 2
     host.cpu_freq = "3GHz"
-    image = GuestfsImage(system, disk_images.DistroDiskImage(system, name="base"))
+    image = GuestfsImage(system, disk_images.Ubuntu2204CustomKernelDiskImage(system))
     tt_image.add_tt_kmd(image)
     host.add_disk(image)
     host.add_disk(disk_images.LinuxConfigDiskImage(system, host))
