@@ -12,5 +12,8 @@
 	"remoteEnv": {
 		"PATH": "${containerEnv:PATH}:${containerWorkspaceFolder}/ttsim_bm"
 	},
-	"onCreateCommand": "./.devcontainer/onCreate.sh"
+	"onCreateCommand": "./.devcontainer/onCreate.sh",
+	"runArgs": [
+		"--device=/dev/kvm"
+	]
 }
