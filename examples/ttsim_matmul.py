@@ -26,7 +26,6 @@ Tensix kernels), UMD, and tt-kmd -- while the chip itself is libttsim behind the
 SimBricks PCIe adapter. The image is built by the run itself: the base image
 plus a tt-kmd layer and a TT-Metalium layer.
 
-    rm -rf out   # --force re-uses the run id but does not clear the directory
     simbricks-run --verbose --force --global-input-dir /global_input \\
         examples/ttsim_matmul.py
 
