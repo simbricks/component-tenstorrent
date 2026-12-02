@@ -1,56 +1,119 @@
 # component-tenstorrent
 
-SimBricks integration for [Tenstorrent's ttsim](https://github.com/tenstorrent/ttsim).
+SimBricks component repo for [ttsim](https://github.com/tenstorrent/ttsim), Tenstorrent's functional
+simulator of its Wormhole and Blackhole accelerators. It bundles the SimBricks adapter that presents
+ttsim's chip model as a PCIe device, the Python packages that integrate it into the SimBricks
+orchestration framework, and the image layers that put Tenstorrent's driver and software stack into the
+guest — all shipped as conda packages so users install only the piece they need.
 
-Presents `libttsim.so` — Tenstorrent's Wormhole/Blackhole chip model — as a
-SimBricks PCIe device, so a simulated host can boot Linux, load Tenstorrent's
-real kernel driver, and run a PyTorch workload on a simulated accelerator.
+With it, a simulated host boots Linux, binds the accelerator with Tenstorrent's real kernel driver
+(tt-kmd), and runs unmodified Tenstorrent software on it: a PyTorch matmul through ttnn and
+TT-Metalium, or TinyLlama compiled by TT-Forge.
 
-The chip model is **not** bundled or modified, and it knows nothing about
-SimBricks. The whole integration is ~700 lines of C++ that translate between the
-`libttsim_*` C ABI and the SimBricks PCIe protocol, plus two small Python
-modules describing the device and how to launch it. `libttsim.so` is `dlopen`ed
-at runtime, so one binary serves every chip build (`wh`, `bh`, `wh_x2`, …).
+For ttsim itself — what it models, how to build it — see [its repository](https://github.com/tenstorrent/ttsim).
+This README only covers what is specific to the SimBricks integration. The chip model, `libttsim.so`, is
+**not** bundled or modified, and it knows nothing about SimBricks: the adapter `dlopen`s it at runtime and
+translates between its `libttsim_*` C ABI and the SimBricks PCIe protocol. See
+[How the adapter works](#how-the-adapter-works).
 
 ## Layout
 
-| Path | Contents |
+| Path | Description |
 |---|---|
-| `ttsim_bm/` | The adapter: SimBricks PCIe protocol ⟷ `libttsim_*` ABI. Builds `simb_ttsim_bm`. |
-| `ttsim_sys_py/` | `simbricks.components.tenstorrent.system` — the hardware description and the guest image layers. |
-| `ttsim_sim_bm_py/` | `simbricks.components.tenstorrent.simulation.behavioral` — the simulator class. |
-| `conda-recipes/` | Three packages: `…-sys-py`, `…-sim-bm-py`, `…-sim-bm-bin`. |
-| `examples/` | Runnable experiments, and the matmul demo they load into the guest. |
+| `ttsim_bm/` | The adapter: SimBricks PCIe protocol ⟷ `libttsim_*` C ABI. Produces `simb_ttsim_bm`. |
+| `ttsim_bm/cxxopts.h` | Vendored [cxxopts](https://github.com/jarro2783/cxxopts) 3.3.1 (MIT, header-only), the adapter's command-line parser. |
+| `ttsim_sys_py/` | Python *system* package (`simbricks-tenstorrent-sys-py`), exposing `simbricks.components.tenstorrent.system`. |
+| `ttsim_sys_py/…/system/image.py` | The guest image layers: `add_tt_kmd`, `add_tt_metal`, `add_tt_forge`, `add_tiny_llama`. |
+| `ttsim_sys_py/…/system/data/*.sh` | The guest-side install scripts those layers run. Shipped inside the package, so building an image needs no checkout. |
+| `ttsim_sim_bm_py/` | Python *simulation* package (`simbricks-tenstorrent-sim-bm-py`), exposing `simbricks.components.tenstorrent.simulation.behavioral`. |
+| `conda-recipes/simbricks-tenstorrent-sys-py/` | Conda recipe for the noarch system python package. |
+| `conda-recipes/simbricks-tenstorrent-sim-bm-py/` | Conda recipe for the noarch simulation python package. |
+| `conda-recipes/simbricks-tenstorrent-sim-bm-bin/` | Conda recipe for the compiled adapter (`simbricks-tenstorrent-sim-bm-bin`). |
+| `conda-recipes/conda_build_config.yaml` | Shared version / URL variables used by all recipes. |
+| `examples/ttsim_kmd.py` | Runnable virtual prototype: a guest that binds the device with tt-kmd. |
+| `examples/ttsim_matmul.py` | Runnable virtual prototype: a PyTorch matmul on the device through ttnn. Copies `examples/tt_matmul_demo.py` into the guest as the workload. |
+| `examples/ttsim_tiny_llama.py` | Runnable virtual prototype: Tenstorrent's TinyLlama demo on the device through TT-Forge. |
+| `Makefile` | Top-level driver for the builds below. |
+| `.devcontainer/conda-build/` | VS Code dev container providing a ready-to-use conda build environment. |
 
-## Building
+## Conda packages
 
-Needs `simbricks-lib` (headers + `libparser.a`/`libpcie.a`/`libbase.a`):
+This repo produces three packages:
 
-```bash
-micromamba install -c https://conda.simbricks.io/latest simbricks-lib
+- **`simbricks-tenstorrent-sys-py`** — noarch Python package with the *system* components:
+  `TenstorrentAccel`, the `TenstorrentLinuxHost` / `TenstorrentUserspaceHost` hosts, and the guest image
+  layers in `image`. These describe *what* is being built and carry no simulator dependency, so a system
+  description can be written (and shared) without installing the adapter. It also carries the guest
+  install scripts.
+- **`simbricks-tenstorrent-sim-bm-py`** — noarch Python package with `TTSimDevSim`, the simulator choice
+  for a `TenstorrentAccel`. It builds on the system package (both live in the shared
+  `simbricks.components.tenstorrent` namespace) and pins it with `==` to the co-built version.
+- **`simbricks-tenstorrent-sim-bm-bin`** — the compiled adapter, installed as **`simb_ttsim_bm` in
+  `$PREFIX/bin`**. That name is not incidental: `TTSimDevSim` passes `executable="simb_ttsim_bm"` and the
+  binary is resolved through `PATH`. The package depends on both python packages at the same version, so
+  installing the simulator also pulls in its orchestration glue. It is built for Wormhole; see
+  [Status and known issues](#status-and-known-issues).
+
+The `bm` in the names is the *flavor* — a behavioral model. ttsim is functional, not cycle-accurate.
+
+Two things are deliberately **not** packaged:
+
+- **`libttsim.so`.** The adapter loads whichever build it is pointed at (`TTSimDevSim(lib_path=...)`).
+  Download a release with `make libttsim` (see [Prerequisites](#prerequisites)) or build it from ttsim's
+  sources.
+- **An image-build backend.** The layers in `image` apply to any SimBricks layered disk image. The examples
+  use `GuestfsImage` from `simbricks-imagebuild-guestfs`, which has to be installed alongside.
+
+External dependencies that are *not* built here — `simbricks-lib` (needed to build the adapter) and
+`simbricks-orchestration` / `simbricks-utils` (runtime deps of the python packages) — are resolved
+automatically from the public SimBricks conda channel (`https://conda.simbricks.io/latest`, wired into the
+build via the Makefile's `SIMB_CONDA_CHANNEL`). You do **not** need to install them by hand.
+
+## Prerequisites
+
+- A conda installation with `conda build` available. The easiest path is the bundled dev container
+  (`.devcontainer/conda-build/`), based on the SimBricks `conda-build-env` image — "Reopen in Container" in
+  VS Code and everything is ready. On creation it also installs `simbricks-lib`, `simbricks-local`,
+  `simbricks-qemu-sim-bin`, `simbricks-imagebuild-guestfs` and libguestfs, which covers the examples too.
+- If not using the dev container: a C++17 toolchain and `make`.
+- A `libttsim.so` for the chip you simulate. `make libttsim` downloads ttsim's v1.17.0 release build into
+  `libttsim/`, which is where the examples look:
+
+  ```sh
+  make libttsim TTSIM_CHIP=wh     # or bh
+  ```
+
+## Building the conda packages
+
+```sh
+# Build all three packages in dependency order: the python packages first, then
+# the binary package (which depends on them and resolves them from the local
+# channel). External deps are pulled from the SimBricks channel automatically.
+make conda-packages
+
+# Or build them individually.
+make ttsim-sys-py-conda
+make ttsim-sim-bm-py-conda     # builds ttsim-sys-py-conda first
+make ttsim-sim-bm-bin-conda
+
+# Redirect conda-build output if desired.
+make conda-packages OUTPUT_FOLDER=./conda-out
 ```
 
-Then:
+Build these sequentially (do not pass `-j`), so each build finds the packages produced by the previous one
+in the local channel.
 
-```bash
-# The chip model (or download it from ttsim's releases page).
-make libttsim TTSIM_CHIP=wh
+## Running the examples
 
-# The adapter and the python packages.
-make ttsim-build SIMBRICKS_INC_DIR=$CONDA_PREFIX/include SIMBRICKS_LIB_DIR=$CONDA_PREFIX/lib
-make ttsim-python-develop
-```
-
-## Examples
-
-Both build their guest image as part of the run — the SimBricks base image plus
-layers applied offline by `virt-customize` — so there is nothing to prepare
-beyond the base image and the `simbricks-imagebuild-guestfs` package. Images are
-cached by content, so only the first run pays for the build.
+Each example builds its guest image as part of the run: the runner downloads a SimBricks Ubuntu base image
+from the SimBricks image registry and applies this repo's layers to it offline with `virt-customize` (see
+[Guest software and disk images](#guest-software-and-disk-images)). Built images are cached by content in
+`<workdir>/.image-cache` (override with `--image-cache-dir`), so only the first run pays for the build. All
+three expect a Wormhole `libttsim/libttsim.so` (`make libttsim TTSIM_CHIP=wh`).
 
 `examples/ttsim_kmd.py` boots a guest that binds the device with tt-kmd:
 
-```bash
+```sh
 simbricks-run --verbose --force --global-input-dir /global_input examples/ttsim_kmd.py
 ```
 
@@ -60,12 +123,11 @@ crw------- 1 root root 249, 0 /dev/tenstorrent/0
 TTSIM KMD: PASS /dev/tenstorrent/0 present
 ```
 
-`examples/ttsim_matmul.py` runs a PyTorch matmul on the accelerator: `ttnn`
-converts the tensors, TT-Metalium JIT-compiles the Tensix kernels and pushes
-them over PCIe through UMD and tt-kmd, and the result comes back to torch.
+`examples/ttsim_matmul.py` runs a PyTorch matmul on the accelerator: `ttnn` converts the tensors,
+TT-Metalium JIT-compiles the Tensix kernels and pushes them over PCIe through UMD and tt-kmd, and the result
+comes back to torch.
 
-```bash
-rm -rf out   # --force re-uses the run id but does not clear it
+```sh
 simbricks-run --verbose --force --global-input-dir /global_input examples/ttsim_matmul.py
 ```
 
@@ -75,11 +137,26 @@ TTSIM MATMUL: pcc=0.999987 (threshold 0.99)
 TTSIM MATMUL: PASS
 ```
 
-The device computes in bfloat16 and accumulates in a different order than torch,
-so the check is Pearson correlation against the reference — the criterion
-tt-metal's own tests use. The example uses a single 32×32 tile; edit `M`/`K`/`N`
-in `examples/tt_matmul_demo.py` for a larger problem (128, a 4×4 grid of tiles,
-also passes).
+The device computes in bfloat16 and accumulates in a different order than torch, so the check is Pearson
+correlation against the reference — the criterion tt-metal's own tests use. The example uses a single 32×32
+tile; edit `M`/`K`/`N` in `examples/tt_matmul_demo.py` for a larger problem (128, a 4×4 grid of tiles, also
+passes).
+
+`examples/ttsim_tiny_llama.py` runs Tenstorrent's
+[TinyLlama demo](https://github.com/tenstorrent/tt-forge/blob/1.4.0/demos/tt-xla/nlp/pytorch/tiny_llama_demo.py):
+TT-Forge compiles TinyLlama-1.1B in the guest and runs a forward pass on the chip. The model is baked into
+the image, so the guest needs no network. Expect a very long run — about 2 GiB of weights are written to the
+chip through the adapter — and a large guest (16 GiB of RAM, a 32 GiB image).
+
+```sh
+simbricks-run --verbose --force --global-input-dir /global_input examples/ttsim_tiny_llama.py
+```
+
+```
+TTSIM TINYLLAMA: PASS
+```
+
+The demo prints its predictions but no verdict of its own, so the PASS line reflects its exit status.
 
 Three warnings in the log are expected rather than symptoms:
 
@@ -89,88 +166,262 @@ Three warnings in the log are expected rather than symptoms:
 | `Board n150 expects 1 units, but harvest mask indicates 0` (UMD) | `ARC_GET_HARVESTING` reports nothing harvested, while a real n150 has one Tensix row fused off. |
 | `AICLK failed to settle ... Expected 500, observed 1000` (UMD) | On close UMD asks for the idle clock; the model always reports its nominal 1000 MHz. |
 
-Both examples run unsynchronized; set `SYNC = True` in either for a lockstep
-run. Note that `libttsim` is a *functional*, not cycle-accurate, model, so treat
-any timing as approximate.
+All examples run unsynchronized: `libttsim` is a *functional* model, so a lockstep run costs wall-clock time
+without buying accuracy. Set `SYNC = True` in an example for a synchronized run, and treat any timing as
+approximate either way.
 
-## How it works
+## Guest software and disk images
+
+The guest has to carry Tenstorrent's software: the tt-kmd kernel module for every use, and a user-mode
+stack on top of it for the workloads. `image.py` provides each piece as a layer on a SimBricks layered disk
+image. Each layer runs one of the packaged scripts in `data/` as root inside the image being built:
+
+```python
+from simbricks.imagebuild.guestfs import GuestfsImage
+from simbricks.orchestration.system import disk_images
+from simbricks.components.tenstorrent.system import image as tt_image
+
+image = GuestfsImage(system, disk_images.Ubuntu2204CustomKernelDiskImage(system))
+tt_image.add_tt_metal(image)          # tt-kmd + TT-Metalium / ttnn / PyTorch
+host.add_disk(image)
+```
+
+| Layer | Installs | Needs | Disk size |
+|---|---|---|---|
+| `add_tt_kmd` | tt-kmd, built against the image's newest kernel build tree and autoloaded on boot. | — | the base image's |
+| `add_tt_metal` | `add_tt_kmd`, plus ttnn (which bundles the TT-Metalium runtime and UMD), CPU-only PyTorch, and the sfpi RISC-V toolchain tt-metal JIT-compiles kernels with. | — | 16G |
+| `add_tt_forge` | `add_tt_kmd`, plus TT-Forge's TT-XLA wheel (`pjrt-plugin-tt`) and its sfpi toolchain. | Python 3.12, i.e. an Ubuntu 24.04 base. | 24G |
+| `add_tiny_llama` | `add_tt_forge`, plus the TinyLlama demo and its model, resolvable offline. | As `add_tt_forge`. | 32G |
+
+`add_tt_metal` and `add_tt_forge` each bring their own TT-Metalium runtime, so an image gets one or the
+other; `tt-forge.sh` refuses to run on an image that already has the ttnn stack.
+
+Versions are pinned in `image.py` (`TTNN_VERSION`, `TORCH_VERSION`, `PJRT_PLUGIN_TT_VERSION`,
+`TT_FORGE_REF`, `TINY_LLAMA_REVISION`, …) and can be overridden per call. They are baked into the script
+text, so changing one changes the layer's hash and rebuilds rather than reusing a cached image. tt-kmd is
+built from its `main` branch by default, and **new commits on it do not** invalidate a cached image — the
+hash covers the ref name, not what it points at. Pass a commit as `ref` when that matters.
+
+The build itself needs network (it clones tt-kmd, installs wheels and downloads the model); the simulated
+guest does not, since everything it runs is installed at build time.
+
+### The hosts
+
+- **`TenstorrentLinuxHost`** mounts `/proc` and `/sys` — the payload runs as `init=`, so nothing else has —
+  and loads the `tenstorrent` module after boot. Enough for an image with `add_tt_kmd`.
+- **`TenstorrentUserspaceHost`** additionally prepares the guest for UMD, the user-mode driver under
+  TT-Metalium. UMD maps its host-visible scratch memory out of a **1 GiB hugepage** and finds it by scanning
+  `/proc/mounts`; its only alternative needs an IOMMU this platform does not have. Contiguous 1 GiB cannot
+  be obtained reliably after boot, so the host reserves the pages on the kernel command line
+  (`hugepagesz=1G hugepages=N`, one by default) and mounts `hugetlbfs` at `/dev/hugepages-1G`. Use it for
+  images with `add_tt_metal`, `add_tt_forge` or `add_tiny_llama`.
+
+### Guest requirements
+
+- **Kernel config.** tt-kmd needs `CONFIG_HWMON` and `CONFIG_DMA_SHARED_BUFFER`; without them `modpost`
+  fails on `hwmon_device_register_with_info`, `dma_buf_export` and `dma_buf_move_notify`. The SimBricks
+  custom-kernel base images carry both, so the module builds against the kernel the image already boots.
+- **AVX2.** `libtt_metal.so` needs it, and QEMU's default `qemu64` CPU has no AVX at all — importing `ttnn`
+  on it dies with SIGILL. `QemuSim` runs QEMU with `-cpu Skylake-Server`, so this only matters with other
+  host simulators.
+
+## How the adapter works
 
 ### BAR translation, not config forwarding
 
-`libttsim` keeps fixed internal BAR bases and decodes accesses by absolute
-physical address; SimBricks assigns BARs host-side and delivers `(bar, offset)`.
-The adapter declares the sizes in its device intro and translates
-`(bar, offset) → base + offset`. Config space is only ever **read** — writing it
-would move `libttsim`'s bases out from under the translation, and the ABI
-documents config writes as fatal anyway.
+`libttsim` keeps fixed internal BAR bases and decodes accesses by absolute physical address; SimBricks
+assigns BARs host-side and delivers `(bar, offset)`. The adapter declares the sizes in its device intro and
+translates `(bar, offset) → base + offset`. Config space is only ever **read** — writing it would move
+`libttsim`'s bases out from under the translation, and the ABI documents config writes as fatal anyway.
 
-Geometry is keyed on the device ID read back from config space, so the binary is
-chip-agnostic:
+The BAR sizes are looked up by the device ID read back from config space. The BAR2 *base*, however, differs
+between the chip builds and is fixed when the adapter is compiled, by `TTSIM_CHIP`:
 
-| BAR | Base | Size (WH) | Size (BH) |
-|---|---|---|---|
-| 0 | `0x1_0000_0000` | 512 MiB | 512 MiB |
-| 2 | `0x1_2000_0000` | 1 MiB | 1 MiB |
-| 4 | `0x8_0000_0000` | 32 MiB | 32 GiB |
+| BAR | Base (`wh`) | Base (`bh`) | Size (`wh`) | Size (`bh`) |
+|---|---|---|---|---|
+| 0 | `0x1_0000_0000` | `0x1_0000_0000` | 512 MiB | 512 MiB |
+| 2 | `0x0_C000_0000` | `0x1_2000_0000` | 1 MiB | 1 MiB |
+| 4 | `0x8_0000_0000` | `0x8_0000_0000` | 32 MiB | 32 GiB |
 
-The chip advertises **no interrupts** (`interrupt_pin = 0`, no capability list,
-no MSI/MSI-X), so the adapter never sends an interrupt message; guest software
-polls. The one capability the guest does see is a PCI Express capability
-synthesized by QEMU, because `TenstorrentAccel` sets the `pcie` parameter.
+The chip advertises **no interrupts** (`interrupt_pin = 0`, no capability list, no MSI/MSI-X), so the
+adapter never sends an interrupt message; guest software polls. The one capability the guest does see is a
+PCI Express capability synthesized by QEMU, because `TenstorrentAccel` sets the `pcie` parameter.
 
 ### The two invariants in `ttsim_bm.cc`
 
-**`libttsim` is not reentrant**, so it is entered from exactly one place.
-`PollPcie()` never calls into it — it copies MMIO requests out of their
-shared-memory slots into a queue, and `DrainDeferredMmio()` is the sole caller of
-the MMIO entry points.
+**`libttsim` is not reentrant**, so it is entered from exactly one place. `PollPcie()` never calls into it —
+it copies MMIO requests out of their shared-memory slots into a queue, and `DrainDeferredMmio()` is the sole
+caller of the MMIO entry points.
 
-**`libttsim`'s DMA callbacks are synchronous** while SimBricks DMA is
-request/completion asynchronous. `DmaPumpUntil()` bridges this with a nested poll
-loop. Safe because DMA callbacks are never nested: `libttsim` chunks transfers at
-4 KiB and issues them sequentially. DMA is initiated from *both*
-`libttsim_clock` (a NoC access to the host window) and from an MMIO write to the
-BAR2 doorbell, which runs the DMA engine inline, so the pump must work from
-inside any `libttsim` call.
+**`libttsim`'s DMA callbacks are synchronous** while SimBricks DMA is request/completion asynchronous.
+`DmaPumpUntil()` bridges this with a nested poll loop. Safe because DMA callbacks are never nested:
+`libttsim` chunks transfers at 4 KiB and issues them sequentially. DMA is initiated from *both*
+`libttsim_clock` (a NoC access to the host window) and from an MMIO write to the BAR2 doorbell, which runs
+the DMA engine inline, so the pump must work from inside any `libttsim` call.
 
-A corollary that is easy to get wrong: **an outgoing message slot must never be
-held across a `libttsim` call.** Slots are handed out and consumed in ring order,
-so if a nested DMA sent slot N+1 while we still held an unsent slot N, the peer
-would block on N — which we could not send until that DMA completed. Every path
+A corollary that is easy to get wrong: **an outgoing message slot must never be held across a `libttsim`
+call.** Slots are handed out and consumed in ring order, so if a nested DMA sent slot N+1 while we still held
+an unsent slot N, the peer would block on N — which we could not send until that DMA completed. Every path
 completes its `libttsim` call into a local buffer first, then allocates the slot.
 
 ### Time
 
-`libttsim_clock(n)` advances `n` steps and time moves only inside it. The chip
-reports a 1000 MHz AICLK, so one step is one nanosecond by default
-(`--clock-freq-mhz`). Unsynchronized, the adapter runs steps in batches
-(`--max-batch-clocks`); synchronized, it runs to whatever deadline SimBricks
-computes, since nothing can need its attention before then.
+`libttsim_clock(n)` advances `n` steps and time moves only inside it. The chip reports a 1000 MHz AICLK, so
+one step is one nanosecond by default (`--clock-freq-mhz`). Unsynchronized, the adapter runs steps in
+batches (`--max-batch-clocks`); synchronized, it runs to whatever deadline SimBricks computes, since nothing
+can need its attention before then.
 
-## Caveats
+### Command line
 
-- **tt-kmd needs `CONFIG_HWMON` and `CONFIG_DMA_SHARED_BUFFER`** in the guest
-  kernel, without which `modpost` fails on `hwmon_device_register_with_info`,
-  `dma_buf_export` and `dma_buf_move_notify`. The SimBricks base kernel carries
-  them (`CONFIG_HWMON=y`, `CONFIG_SYNC_FILE=y`, `CONFIG_DMABUF_MOVE_NOTIFY=y`),
-  so the driver builds against the kernel the image already has.
-- **UMD needs a 1 GiB hugepage in the guest.** It maps its host-visible scratch
-  memory out of one and locates it by scanning `/proc/mounts`; the alternative
-  it offers requires an IOMMU this platform does not have. `TenstorrentUserspaceHost`
-  reserves the pages on the kernel command line and mounts `/dev/hugepages-1G`.
-- **`libtt_metal.so` needs AVX2**, and QEMU's default `qemu64` CPU has no AVX at
-  all — importing `ttnn` on it dies with SIGILL. `QemuSim` uses
-  `-cpu Skylake-Server`.
-- **Latency units are nanoseconds on the wire, picoseconds in the struct**, and
-  `libparser` does not convert; the adapter multiplies by 1000 to compensate.
-  Without it the device syncs 1000x too often and the simulation crawls.
-- **`simbricks-run --force` does not clear the previous output directory.** It
-  re-uses the run id and then fails in `prepare()`. Remove `out/` between runs.
-- **Fatal errors.** Any `libttsim` contract violation prints a diagnostic and
-  `_Exit(1)`s the whole adapter process; there is no way to catch it. The adapter
-  validates BAR ranges and access sizes at its boundary so the common cases
-  produce a readable message first.
-- **Single chip only.** Multi-chip builds (`wh_x2`, …) expose several PCI devices
-  through one library; the adapter presents device 0.
-- **Blackhole** is implemented (device ID `0xB140`) but only Wormhole is
-  exercised by the examples. BH's 32 GiB BAR4 needs adequate guest MMIO space.
+`TTSimDevSim` builds the adapter's command line. To run it by hand:
+
+```
+simb_ttsim_bm PCI-PARAMS-URL [START-TICK] --lib PATH [OPTION...]
+```
+
+`PCI-PARAMS-URL` is the SimBricks interface specification
+(`listen:<sock>:<shm>:sync=<bool>:latency=<ps>:sync_interval=<ps>`) and `START-TICK` the initial simulation
+time in picoseconds. Options are parsed with cxxopts, so `--opt value` and `--opt=value` both work, integers
+may be given in hex (`0x…`), and `simb_ttsim_bm --help` prints the full list:
+
+| Option | Default | `TTSimDevSim` attribute | Purpose |
+|---|---|---|---|
+| `--lib PATH` | *(required)* | `lib_path` | The `libttsim.so` to load. |
+| `--clock-freq-mhz N` | `1000` | `clock_freq_mhz` | Device clock; sets the simulated time per `libttsim_clock` step. |
+| `--max-batch-clocks N` | `500` | `max_batch_clocks` | Clock steps per batch in unsynchronized runs. Larger is faster but services MMIO less promptly. |
+| `--bar4-size N` | the chip's | `bar4_size` | Override BAR4's size, in bytes. |
+| `--progress-secs S` | `10` | — | Seconds between progress lines on stderr; `0` disables them. |
+
+Anything in `TTSimDevSim.extra_args` is appended verbatim, e.g. `dev_sim.extra_args = "--progress-secs 0"`.
+
+## Local development
+
+The Makefile targets are deliberately split so that, while working on this repo, you can build and test the
+adapter or the Python packages **directly** — without going through the conda packaging defined here.
+Install any *other* SimBricks dependencies from the conda channel and iterate on just the piece you are
+changing.
+
+### Adapter
+
+```sh
+# Build ttsim_bm/simb_ttsim_bm for TTSIM_CHIP (this is also what a bare `make`
+# does). Point the SimBricks include/lib dirs at your env (e.g. your conda
+# prefix) so it can link.
+make ttsim-build TTSIM_CHIP=wh \
+    SIMBRICKS_INC_DIR="$CONDA_PREFIX/include" \
+    SIMBRICKS_LIB_DIR="$CONDA_PREFIX/lib"
+
+# Install it as $(PREFIX)/bin/simb_ttsim_bm. This builds first, so pass the
+# same variables as above.
+make ttsim-install PREFIX=/path/to/prefix ...
+
+# Reset the build.
+make clean
+```
+
+Changing `TTSIM_CHIP` does not by itself trigger a rebuild; run `make clean` when switching chips.
+
+The dev container appends `ttsim_bm/` to `PATH`, so there a fresh `make ttsim-build` is what `TTSimDevSim`
+runs, with no install step — unless `simbricks-tenstorrent-sim-bm-bin` is installed too, which comes first
+on `PATH`.
+
+### Python packages
+
+```sh
+# Editable installs — iterate on the python code without reinstalling.
+# The system package is installed first so the simulation package's imports resolve.
+make ttsim-python-develop
+```
+
+## Make target reference
+
+| Target | Description |
+|---|---|
+| `ttsim-build` (default) | Build the adapter binary for `$(TTSIM_CHIP)`. |
+| `ttsim-install` | Install the adapter into `$(PREFIX)/bin/simb_ttsim_bm` (builds `ttsim-build` first). |
+| `libttsim` | Download ttsim's v1.17.0 `libttsim.so` for `$(TTSIM_CHIP)` into `$(LIBTTSIM_DIR)`. |
+| `all` | Build all conda packages (alias for `conda-packages`). |
+| `conda-packages` | Build all three conda packages in dependency order. |
+| `ttsim-sys-py-conda` | Build the `simbricks-tenstorrent-sys-py` conda package. |
+| `ttsim-sim-bm-py-conda` | Build the `simbricks-tenstorrent-sim-bm-py` conda package (builds `ttsim-sys-py-conda` first). |
+| `ttsim-sim-bm-bin-conda` | Build the `simbricks-tenstorrent-sim-bm-bin` conda package. |
+| `ttsim-python-develop` | Editable (`pip install -e`) installs of both python packages. |
+| `pypi-build` / `pypi-publish` | Build / publish the python wheels with poetry. |
+| `clean` | Remove the adapter's build artifacts and the python `dist/` dirs. |
+
+### Useful variables
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `TTSIM_CHIP` | `wh` | Chip to build the adapter for (`wh` or `bh`; selects the BAR layout), and which `libttsim.so` `make libttsim` downloads. |
+| `LIBTTSIM_DIR` | `$(CURDIR)/libttsim` | Where `make libttsim` puts `libttsim.so`. |
+| `PREFIX` | `$(pwd)/out` | Install prefix for `ttsim-install`. |
+| `SIMBRICKS_INC_DIR` | `$(PREFIX)/include` | SimBricks headers for the adapter build. |
+| `SIMBRICKS_LIB_DIR` | `$(PREFIX)/lib` | SimBricks static libs (`libparser.a`, `libpcie.a`, `libbase.a`) the adapter links against. |
+| `PYTHON` | `python` | Interpreter used for `ttsim-python-develop`. |
+| `SIMB_CONDA_CHANNEL` | `-c https://conda.simbricks.io/latest` | Channel searched by `conda build` for external SimBricks deps. |
+| `OUTPUT_FOLDER` | *(unset)* | If set, passed to `conda build --output-folder`. |
+
+## Using it in a virtual prototype
+
+With the packages installed, the Tenstorrent classes are imported from the shared
+`simbricks.components.tenstorrent` namespace and wired up like any other SimBricks PCIe device:
+
+```python
+from simbricks.components.qemu.simulation import qemu as qemu_sim
+from simbricks.components.tenstorrent.simulation.behavioral import ttsim as tt_bm
+from simbricks.components.tenstorrent.system import image as tt_image
+from simbricks.components.tenstorrent.system import ttsim as tt_sys
+from simbricks.imagebuild.guestfs import GuestfsImage
+from simbricks.orchestration.helpers import instantiation as inst_helpers
+from simbricks.orchestration.simulation import base as sim_base
+from simbricks.orchestration.system import base as sys_base
+from simbricks.orchestration.system import disk_images
+from simbricks.orchestration.system import pcie as sys_pcie
+
+system = sys_base.System()
+
+host = tt_sys.TenstorrentLinuxHost(system)
+image = GuestfsImage(system, disk_images.Ubuntu2204CustomKernelDiskImage(system))
+tt_image.add_tt_kmd(image)
+host.add_disk(image)
+host.add_disk(disk_images.LinuxConfigDiskImage(system, host))
+
+accel = tt_sys.TenstorrentAccel(system, chip="wh")   # must match the libttsim.so build
+host_if = sys_pcie.PCIeHostInterface(host)
+host.add_if(host_if)
+sys_pcie.PCIeChannel(host=host_if, dev=accel._pci_if)
+
+simulation = sim_base.Simulation(name="ttsim", system=system)
+host_sim = qemu_sim.QemuSim(simulation)
+host_sim.add(host)
+dev_sim = tt_bm.TTSimDevSim(simulation, lib_path="/path/to/libttsim.so")
+dev_sim.add(accel)
+
+instantiations = [inst_helpers.simple_instantiation(simulation)]
+```
+
+Complete, runnable experiments are in [`examples/`](examples/); see
+[Running the examples](#running-the-examples).
+
+## Status and known issues
+
+- **The adapter binary is built per chip.** BAR2's base differs between Wormhole and Blackhole and is a
+  compile-time choice (`TTSIM_CHIP`), so an adapter has to be paired with a `libttsim.so` for the same chip.
+  The `simbricks-tenstorrent-sim-bm-bin` conda package is built for `wh`; build from source with
+  `TTSIM_CHIP=bh` for Blackhole.
+- **Blackhole** is implemented (device ID `0xB140`), but only Wormhole is exercised by the examples. Its
+  32 GiB BAR4 needs adequate guest MMIO space.
+- **Single chip only.** Multi-chip builds (`wh_x2`, …) expose several PCI devices through one library; the
+  adapter presents device 0.
+- **Fatal errors.** Any `libttsim` contract violation prints a diagnostic and `_Exit(1)`s the whole adapter
+  process; there is no way to catch it. The adapter validates BAR ranges and access sizes at its boundary so
+  the common cases produce a readable message first.
+
+## Versioning
+
+`conda-recipes/conda_build_config.yaml`'s `simbricks_version` is the single source of truth for the conda
+package versions built here, and for the `==` pins between them (`sim-bm-bin` → `sim-bm-py` and `sys-py`,
+`sim-bm-py` → `sys-py`). It MUST stay in sync with the `version` in both `ttsim_sys_py/pyproject.toml` and
+`ttsim_sim_bm_py/pyproject.toml`, which drive the versions of the built wheels. External dependencies (e.g.
+`simbricks-lib`) are not tied to it; they carry their own `>=` bounds since they release independently.
