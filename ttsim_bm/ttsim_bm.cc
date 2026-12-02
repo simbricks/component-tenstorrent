@@ -56,6 +56,7 @@
 #include <cstring>
 #include <ctime>
 #include <deque>
+#include <string>
 
 /* Must precede the extern "C" block: the SimBricks headers reach <atomic>
  * through this, and templates cannot have C linkage. */
@@ -66,6 +67,7 @@ extern "C" {
 #include <simbricks/pcie/if.h>
 }
 
+#include "cxxopts.h"
 #include "libttsim_abi.h"
 
 /******************************************************************************/
@@ -256,6 +258,12 @@ bool PollPcie() {
       r.offset = msg->read.offset;
       r.len = msg->read.len;
       r.bar = msg->read.bar;
+      if (r.len > kMaxMmioLen) {
+        /* DrainDeferredMmio reads into a kMaxMmioLen stack buffer. */
+        fprintf(stderr, "ttsim_bm: MMIO read len %u exceeds %u\n", r.len,
+                kMaxMmioLen);
+        exit(1);
+      }
       mmio_q.push_back(r);
       break;
     }
@@ -691,85 +699,93 @@ bool InitSimBricks(const char *url, struct SimbricksProtoPcieDevIntro *di) {
 /******************************************************************************/
 /* Entry point */
 
-void PrintUsage(const char *argv0) {
-  fprintf(stderr,
-          "Usage: %s PCI-PARAMS-URL [START-TICK] --lib LIBTTSIM.SO [options]\n"
-          "\n"
-          "  PCI-PARAMS-URL     listen:<sock>:<shm>:sync=<bool>:latency=<ps>"
-          ":sync_interval=<ps>\n"
-          "  START-TICK         initial simulation time in picoseconds\n"
-          "\n"
-          "Options:\n"
-          "  --lib PATH             path to libttsim.so (required)\n"
-          "  --clock-freq-mhz N     device clock frequency (default 1000)\n"
-          "  --max-batch-clocks N   clock steps per batch (default 500)\n"
-          "  --bar4-size N          override BAR4 size in bytes\n"
-          "  --progress-secs N      progress line interval, 0 to disable"
-          " (default 10)\n",
-          argv0);
-}
-
 struct Options {
-  const char *url = nullptr;
-  const char *lib_path = nullptr;
+  std::string url;
+  std::string lib_path;
   uint64_t start_tick = 0;
   uint64_t clock_freq_mhz = 1000;
 };
 
+/* Appended to cxxopts' help. The positional arguments are kept in a group that
+ * is never printed, since cxxopts would list them as `--url arg`. */
+const char kPositionalHelp[] =
+    "\n"
+    " Positional arguments:\n"
+    "  PCI-PARAMS-URL            SimBricks PCIe interface parameters, e.g.\n"
+    "                            listen:<sock>:<shm>:sync=<bool>:latency=<ps>"
+    ":sync_interval=<ps>\n"
+    "  START-TICK                Initial simulation time in picoseconds "
+    "(default: 0)\n";
+
+/** Parse the command line into `o` and the tuning globals. --help prints the
+ * help text and exits; an error prints a diagnostic and the help text to stderr
+ * and returns false. */
 bool ParseOptions(int argc, char *argv[], struct Options *o) {
-  int positional = 0;
-  for (int i = 1; i < argc; i++) {
-    const char *a = argv[i];
-    if (strncmp(a, "--", 2) != 0) {
-      if (positional == 0) {
-        o->url = a;
-      } else if (positional == 1) {
-        o->start_tick = strtoull(a, nullptr, 0);
-      } else {
-        fprintf(stderr, "ttsim_bm: unexpected argument '%s'\n", a);
-        return false;
-      }
-      positional++;
-      continue;
+  cxxopts::Options options("simb_ttsim_bm",
+                           "SimBricks PCIe adapter for Tenstorrent's ttsim.");
+  options.positional_help("PCI-PARAMS-URL [START-TICK]");
+
+  // clang-format off
+  options.add_options()
+      ("lib", "Path to libttsim.so (required)",
+       cxxopts::value<std::string>(), "PATH")
+      ("clock-freq-mhz", "Device clock frequency in MHz",
+       cxxopts::value<uint64_t>()->default_value("1000"), "N")
+      ("max-batch-clocks", "Upper bound on clock steps per libttsim_clock "
+       "call", cxxopts::value<uint32_t>()->default_value("500"), "N")
+      ("bar4-size", "Override the chip's BAR4 size, in bytes",
+       cxxopts::value<uint64_t>(), "N")
+      ("progress-secs", "Seconds between progress lines, 0 to disable",
+       cxxopts::value<double>()->default_value("10"), "S")
+      ("h,help", "Print this help and exit");
+  options.add_options("positional")
+      ("url", "", cxxopts::value<std::string>())
+      ("start-tick", "", cxxopts::value<uint64_t>()->default_value("0"));
+  // clang-format on
+  options.parse_positional({"url", "start-tick"});
+
+  std::string error;
+  try {
+    cxxopts::ParseResult r = options.parse(argc, argv);
+
+    if (r.count("help")) {
+      fprintf(stdout, "%s%s", options.help({""}).c_str(), kPositionalHelp);
+      exit(0);
     }
 
-    /* everything below takes a value */
-    if (i + 1 >= argc) {
-      fprintf(stderr, "ttsim_bm: option '%s' requires a value\n", a);
-      return false;
-    }
-    const char *v = argv[++i];
-
-    if (strcmp(a, "--lib") == 0) {
-      o->lib_path = v;
-    } else if (strcmp(a, "--clock-freq-mhz") == 0) {
-      o->clock_freq_mhz = strtoull(v, nullptr, 0);
-    } else if (strcmp(a, "--max-batch-clocks") == 0) {
-      max_batch_clocks = static_cast<uint32_t>(strtoul(v, nullptr, 0));
-    } else if (strcmp(a, "--bar4-size") == 0) {
-      bar4_size_override = strtoull(v, nullptr, 0);
-    } else if (strcmp(a, "--progress-secs") == 0) {
-      progress_interval = strtod(v, nullptr);
+    if (!r.unmatched().empty()) {
+      error = "unexpected argument '" + r.unmatched().front() + "'";
+    } else if (!r.count("url")) {
+      error = "a PCI parameters url is required";
+    } else if (!r.count("lib")) {
+      error = "--lib is required";
     } else {
-      fprintf(stderr, "ttsim_bm: unknown option '%s'\n", a);
-      return false;
+      o->url = r["url"].as<std::string>();
+      o->lib_path = r["lib"].as<std::string>();
+      o->start_tick = r["start-tick"].as<uint64_t>();
+      o->clock_freq_mhz = r["clock-freq-mhz"].as<uint64_t>();
+      max_batch_clocks = r["max-batch-clocks"].as<uint32_t>();
+      if (r.count("bar4-size")) {
+        bar4_size_override = r["bar4-size"].as<uint64_t>();
+      }
+      progress_interval = r["progress-secs"].as<double>();
+
+      if (o->clock_freq_mhz == 0) {
+        error = "--clock-freq-mhz must be non-zero";
+      } else if (max_batch_clocks == 0) {
+        error = "--max-batch-clocks must be non-zero";
+      } else if (!(progress_interval >= 0.0)) {
+        error = "--progress-secs must not be negative";
+      }
     }
+  } catch (const cxxopts::exceptions::exception &e) {
+    /* Unknown options, missing values, malformed or out-of-range numbers. */
+    error = e.what();
   }
 
-  if (o->lib_path == nullptr) {
-    fprintf(stderr, "ttsim_bm: --lib is required\n");
-    return false;
-  }
-  if (o->url == nullptr) {
-    fprintf(stderr, "ttsim_bm: a PCI parameters url is required\n");
-    return false;
-  }
-  if (o->clock_freq_mhz == 0) {
-    fprintf(stderr, "ttsim_bm: --clock-freq-mhz must be non-zero\n");
-    return false;
-  }
-  if (max_batch_clocks == 0) {
-    fprintf(stderr, "ttsim_bm: --max-batch-clocks must be non-zero\n");
+  if (!error.empty()) {
+    fprintf(stderr, "ttsim_bm: %s\n\n%s%s", error.c_str(),
+            options.help({""}).c_str(), kPositionalHelp);
     return false;
   }
   return true;
@@ -780,7 +796,6 @@ bool ParseOptions(int argc, char *argv[], struct Options *o) {
 int main(int argc, char *argv[]) {
   struct Options opts;
   if (!ParseOptions(argc, argv, &opts)) {
-    PrintUsage(argv[0]);
     return 1;
   }
 
@@ -790,7 +805,7 @@ int main(int argc, char *argv[]) {
   }
   main_time = opts.start_tick;
 
-  if (!LibTtsimLoad(&lib, opts.lib_path)) {
+  if (!LibTtsimLoad(&lib, opts.lib_path.c_str())) {
     return 1;
   }
 
@@ -803,7 +818,7 @@ int main(int argc, char *argv[]) {
   if (!SetupIntro(&di)) {
     return 1;
   }
-  if (!InitSimBricks(opts.url, &di)) {
+  if (!InitSimBricks(opts.url.c_str(), &di)) {
     return 1;
   }
   link_up = true;
