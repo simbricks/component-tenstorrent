@@ -74,14 +74,14 @@ bool LibTtsimLoad(struct LibTtsim *lib, const char *path) {
                 &lib->set_pci_dma_mem_callbacks, true);
   ok &= Resolve(lib->handle, "libttsim_pci_config_rd32", &lib->pci_config_rd32,
                 true);
+  ok &= Resolve(lib->handle, "libttsim_pci_config_wr32", &lib->pci_config_wr32,
+                true);
   ok &= Resolve(lib->handle, "libttsim_pci_mem_rd_bytes",
                 &lib->pci_mem_rd_bytes, true);
   ok &= Resolve(lib->handle, "libttsim_pci_mem_wr_bytes",
                 &lib->pci_mem_wr_bytes, true);
   ok &= Resolve(lib->handle, "libttsim_clock", &lib->clock, true);
 
-  Resolve(lib->handle, "libttsim_pci_config_wr32", &lib->pci_config_wr32,
-          false);
   Resolve(lib->handle, "libttsim_tile_rd_bytes", &lib->tile_rd_bytes, false);
   Resolve(lib->handle, "libttsim_tile_wr_bytes", &lib->tile_wr_bytes, false);
 

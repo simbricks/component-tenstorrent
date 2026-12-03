@@ -30,10 +30,8 @@ TTSIM_DEPS        ?= $(SIMBRICKS_LIB_DIR)/libparser.a \
                      $(SIMBRICKS_LIB_DIR)/libbase.a
 TTSIM_LDLIBS      ?= -ldl -lpthread
 
-TT_ARCH_VERSION ?= 0
-
 DEPFLAGS   = -MMD -MP
-CPPFLAGS  += -I$(SIMBRICKS_INC_DIR) -DTT_ARCH_VERSION=$(TT_ARCH_VERSION) $(EXTRA_CPPFLAGS)
+CPPFLAGS  += -I$(SIMBRICKS_INC_DIR) $(EXTRA_CPPFLAGS)
 CXXFLAGS  += -Wall -Wextra -Wno-unused-parameter -O3 -fPIC -std=gnu++17 $(EXTRA_CXXFLAGS)
 
 SRCS := ttsim_bm.cc libttsim_abi.cc

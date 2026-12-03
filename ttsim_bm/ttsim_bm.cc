@@ -47,8 +47,6 @@
  * completes its libttsim call into a local buffer first, then allocates a slot.
  */
 
-#include "ttsim_bm.h"
-
 #include <cinttypes>
 #include <cstdint>
 #include <cstdio>
@@ -89,7 +87,13 @@ constexpr uint32_t kMaxDmaChunkCap = 4096;
 constexpr uint64_t kMaxClocksPerCall = 1u << 20;
 
 struct LibTtsim lib;
-const struct TtsimChipInfo *chip;
+
+/** A BAR as libttsim reports it: `base` is the address libttsim decodes,
+ * `flags` are SIMBRICKS_PROTO_PCIE_BAR_*, and size 0 means unimplemented. */
+struct Bar {
+  uint64_t base, size, flags;
+};
+Bar bars[SIMBRICKS_PROTO_PCIE_NBARS];
 
 struct SimbricksPcieIf pcie_if;
 struct SimbricksBaseIfSHMPool shm_pool;
@@ -144,53 +148,54 @@ struct DmaSlot {
   uint32_t len;
 };
 
-}  // namespace
-
 /******************************************************************************/
-/* Chip table */
+/* BARs */
 
-static const struct TtsimChipInfo kChips[] = {
-    {0x401E, "wormhole", TTSIM_BAR0_BASE, 512ull << 20, TTSIM_BAR2_BASE,
-     1ull << 20, TTSIM_BAR4_BASE, 32ull << 20},
-    {0xB140, "blackhole", TTSIM_BAR0_BASE, 512ull << 20, TTSIM_BAR2_BASE,
-     1ull << 20, TTSIM_BAR4_BASE, 32ull << 30},
-};
-
-const struct TtsimChipInfo *TtsimChipLookup(uint16_t device_id) {
-  for (const auto &c : kChips) {
-    if (c.device_id == device_id) {
-      return &c;
-    }
-  }
-  return nullptr;
+uint64_t CfgRdBar(uint32_t off, bool is64) {
+  uint64_t v = lib.pci_config_rd32(0, off);
+  return is64 ? v | uint64_t(lib.pci_config_rd32(0, off + 4)) << 32 : v;
 }
 
-namespace {
+void CfgWrBar(uint32_t off, bool is64, uint64_t v) {
+  lib.pci_config_wr32(0, off, static_cast<uint32_t>(v));
+  if (is64) {
+    lib.pci_config_wr32(0, off + 4, static_cast<uint32_t>(v >> 32));
+  }
+}
+
+/** Standard PCI BAR sizing: write all-ones, read the mask back, restore. The
+ * restore matters because libttsim decodes MMIO against the programmed BARs. */
+void DiscoverBars() {
+  for (uint32_t i = 0; i < SIMBRICKS_PROTO_PCIE_NBARS; i++) {
+    uint32_t off = 0x10 + 4 * i;
+    bool is64 = (lib.pci_config_rd32(0, off) & 0x6) == 0x4;
+    uint64_t orig = CfgRdBar(off, is64);
+    CfgWrBar(off, is64, ~0ull);
+    uint64_t mask = CfgRdBar(off, is64) & ~0xFull;
+    CfgWrBar(off, is64, orig);
+    if (mask) {
+      if (!is64) {
+        mask |= ~0ull << 32;
+      }
+      uint64_t flags = (is64 ? SIMBRICKS_PROTO_PCIE_BAR_64 : 0) |
+                       ((orig & 0x8) ? SIMBRICKS_PROTO_PCIE_BAR_PF : 0);
+      bars[i] = {orig & ~0xFull, ~mask + 1, flags};
+    }
+    i += is64;
+  }
+}
 
 /** Translate a SimBricks (bar, offset) pair into the physical address libttsim
  * decodes. Returns false for an unmapped BAR or an out-of-range offset. */
 bool BarTranslate(uint8_t bar, uint64_t offset, uint32_t len, uint64_t *paddr) {
-  uint64_t base, size;
-  switch (bar) {
-    case TTSIM_BAR_IDX_0:
-      base = chip->bar0_base;
-      size = chip->bar0_size;
-      break;
-    case TTSIM_BAR_IDX_2:
-      base = chip->bar2_base;
-      size = chip->bar2_size;
-      break;
-    case TTSIM_BAR_IDX_4:
-      base = chip->bar4_base;
-      size = bar4_size_override ? bar4_size_override : chip->bar4_size;
-      break;
-    default:
-      return false;
+  if (bar >= SIMBRICKS_PROTO_PCIE_NBARS || bars[bar].size == 0) {
+    return false;
   }
+  uint64_t size = bars[bar].size;
   if (offset > size || len > size - offset) {
     return false;
   }
-  *paddr = base + offset;
+  *paddr = bars[bar].base + offset;
   return true;
 }
 
@@ -602,41 +607,27 @@ void RunLoop() {
 /******************************************************************************/
 /* Setup */
 
-/** Read identity out of libttsim's config space and fill in the SimBricks
- * device intro. Config space is only read, never written: libttsim's internal
- * BAR bases must stay exactly where libttsim_init put them, since BarTranslate
- * maps the host-assigned BARs onto them. */
+/** Fill in the SimBricks device intro from libttsim's config space. */
 bool SetupIntro(struct SimbricksProtoPcieDevIntro *di) {
   uint32_t id = lib.pci_config_rd32(0, 0x00);
+  if (id == 0xFFFFFFFF) {
+    fprintf(stderr, "ttsim_bm: libttsim has no PCI device at 00:00.0\n");
+    return false;
+  }
   uint16_t vendor_id = static_cast<uint16_t>(id & 0xFFFF);
   uint16_t device_id = static_cast<uint16_t>(id >> 16);
-
-  if (vendor_id != TTSIM_PCI_VENDOR_ID) {
-    fprintf(stderr, "ttsim_bm: unexpected vendor id 0x%04x (expected 0x%04x)\n",
-            vendor_id, TTSIM_PCI_VENDOR_ID);
-    return false;
-  }
-
-  chip = TtsimChipLookup(device_id);
-  if (chip == nullptr) {
-    fprintf(stderr,
-            "ttsim_bm: unknown device id 0x%04x; extend the chip table in "
-            "ttsim_bm.cc\n",
-            device_id);
-    return false;
-  }
-
   uint32_t class_rev = lib.pci_config_rd32(0, 0x08);
 
-  uint64_t bar4_size = bar4_size_override ? bar4_size_override : chip->bar4_size;
+  DiscoverBars();
+  if (bar4_size_override && bars[4].size) {
+    bars[4].size = bar4_size_override;
+  }
 
   memset(di, 0, sizeof(*di));
-  di->bars[TTSIM_BAR_IDX_0].len = chip->bar0_size;
-  di->bars[TTSIM_BAR_IDX_0].flags = SIMBRICKS_PROTO_PCIE_BAR_64;
-  di->bars[TTSIM_BAR_IDX_2].len = chip->bar2_size;
-  di->bars[TTSIM_BAR_IDX_2].flags = SIMBRICKS_PROTO_PCIE_BAR_64;
-  di->bars[TTSIM_BAR_IDX_4].len = bar4_size;
-  di->bars[TTSIM_BAR_IDX_4].flags = SIMBRICKS_PROTO_PCIE_BAR_64;
+  for (uint32_t i = 0; i < SIMBRICKS_PROTO_PCIE_NBARS; i++) {
+    di->bars[i].len = bars[i].size;
+    di->bars[i].flags = bars[i].flags;
+  }
 
   di->pci_vendor_id = vendor_id;
   di->pci_device_id = device_id;
@@ -650,12 +641,20 @@ bool SetupIntro(struct SimbricksProtoPcieDevIntro *di) {
   di->pci_msi_nvecs = 0;
   di->pci_msix_nvecs = 0;
 
-  fprintf(stderr,
-          "ttsim_bm: %s %04x:%04x class %02x:%02x rev %02x, "
-          "BAR0 %" PRIu64 " MiB, BAR2 %" PRIu64 " MiB, BAR4 %" PRIu64 " MiB\n",
-          chip->name, vendor_id, device_id, di->pci_class, di->pci_subclass,
-          di->pci_revision, chip->bar0_size >> 20, chip->bar2_size >> 20,
-          bar4_size >> 20);
+  fprintf(stderr, "ttsim_bm: device %04x:%04x class %02x:%02x rev %02x\n",
+          vendor_id, device_id, di->pci_class, di->pci_subclass,
+          di->pci_revision);
+  for (uint32_t i = 0; i < SIMBRICKS_PROTO_PCIE_NBARS; i++) {
+    if (bars[i].size) {
+      fprintf(stderr,
+              "ttsim_bm: BAR%u base 0x%" PRIx64 " size %" PRIu64
+              " KiB %s-bit%s\n",
+              i, bars[i].base, bars[i].size >> 10,
+              (bars[i].flags & SIMBRICKS_PROTO_PCIE_BAR_64) ? "64" : "32",
+              (bars[i].flags & SIMBRICKS_PROTO_PCIE_BAR_PF) ? " prefetchable"
+                                                             : "");
+    }
+  }
   return true;
 }
 

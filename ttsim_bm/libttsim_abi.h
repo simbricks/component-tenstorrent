@@ -48,16 +48,12 @@ struct LibTtsim {
                                     void (*wr)(uint64_t, const void *,
                                                uint32_t));
   uint32_t (*pci_config_rd32)(uint32_t bdf, uint32_t offset);
+  void (*pci_config_wr32)(uint32_t bdf, uint32_t offset, uint32_t data);
   void (*pci_mem_rd_bytes)(uint64_t paddr, void *dst, uint32_t size);
   void (*pci_mem_wr_bytes)(uint64_t paddr, const void *src, uint32_t size);
   void (*clock)(uint32_t n_clocks);
 
-  /* Optional. config_wr32 is documented as a fatal stub (though the current
-   * source implements it) and the tile_* pair is transitional and slated for
-   * removal, so none of these are required to be present and the adapter never
-   * calls them. Resolved only so a missing symbol is reported as information
-   * rather than discovered as a crash. */
-  void (*pci_config_wr32)(uint32_t bdf, uint32_t offset, uint32_t data);
+  /* Optional and never called: transitional, slated for removal. */
   void (*tile_rd_bytes)(uint32_t x, uint32_t y, uint64_t addr, void *dst,
                         uint32_t size);
   void (*tile_wr_bytes)(uint32_t x, uint32_t y, uint64_t addr, const void *src,
