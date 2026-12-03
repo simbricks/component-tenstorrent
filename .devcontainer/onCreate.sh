@@ -13,3 +13,4 @@ sudo chmod 666 /dev/kvm
 conda config --add channels https://conda.simbricks.io/stable
 conda install -y gcc gxx simbricks-lib simbricks-local simbricks-qemu-sim-bin==0.6.0 simbricks-imagebuild-guestfs
 make ttsim-python-develop
+make libttsim

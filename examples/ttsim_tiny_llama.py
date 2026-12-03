@@ -56,12 +56,13 @@ from simbricks.utils import base as utils_base
 #: launched from.
 _HERE = os.path.dirname(os.path.abspath(__file__))
 
-TTSIM_LIB = os.path.normpath(
-    os.path.join(_HERE, "..", "libttsim", "libttsim.so")
-)
+#: Chip to simulate; selects the libttsim.so build below.
+CHIP = "bh"
 
-#: Has to match the chip TTSIM_LIB was built for.
-CHIP = "wh"
+#: Built from the ttsim submodule by `make libttsim TTSIM_CHIP=...`.
+TTSIM_LIB = os.path.normpath(
+    os.path.join(_HERE, "..", "ttsim", "src", "_out", CHIP, "libttsim.so")
+)
 
 #: Run the device and the host in lockstep. Off here: `libttsim` is a functional
 #: model, so the synchronized run costs wall-clock time without buying accuracy.

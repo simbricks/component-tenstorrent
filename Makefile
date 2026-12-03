@@ -39,12 +39,9 @@ OUTPUT_FLAG       := $(if $(OUTPUT_FOLDER),--output-folder $(OUTPUT_FOLDER))
 SIMB_CONDA_CHANNEL:= -c https://conda.simbricks.io/latest
 BASE_BUILD_CMD    := conda build $(SIMB_CONDA_CHANNEL) -m conda-recipes/conda_build_config.yaml $(OUTPUT_FLAG)
 
-LIBTTSIM_DIR         ?= $(abspath $(CURDIR)/libttsim)
-TTSIM_CHIP        ?= wh
-
-tt_arch_map_wh := 0
-tt_arch_map_bh := 1
-tt_arch_lookup = $(or $(tt_arch_map_$(1)),$(error no mapping for TT_ARCH '$(1)'))
+TTSIM_DIR         := ttsim
+TTSIM_CHIP        ?= bh
+LIBTTSIM          := $(TTSIM_DIR)/src/_out/$(TTSIM_CHIP)/libttsim.so
 
 .PHONY: all \
         ttsim-build ttsim-install \
@@ -55,22 +52,21 @@ tt_arch_lookup = $(or $(tt_arch_map_$(1)),$(error no mapping for TT_ARCH '$(1)')
 
 ## --- ttsim_bm SimBricks adapter --------------------------------------------
 
-ttsim-build:
+ttsim-build: libttsim
 	$(MAKE) -C ttsim_bm all CXX="$(CXX)" \
 	    SIMBRICKS_INC_DIR="$(SIMBRICKS_INC_DIR)" \
-	    SIMBRICKS_LIB_DIR="$(SIMBRICKS_LIB_DIR)" \
-	    TT_ARCH_VERSION="$(call tt_arch_lookup,$(TTSIM_CHIP))"
+	    SIMBRICKS_LIB_DIR="$(SIMBRICKS_LIB_DIR)"
 
 ttsim-install: ttsim-build
 	$(MAKE) -C ttsim_bm install-ttsim PREFIX="$(PREFIX)"
+	install -d $(PREFIX)/lib
+	install -m 755 $(LIBTTSIM) $(PREFIX)/lib/libttsim_$(TTSIM_CHIP).so
 
 ## --- libttsim.so ------------------------------------------------------------
 
-# Not packaged here: the adapter dlopens whichever libttsim.so it is pointed at,
-# and upstream publishes release binaries too.
+# Built from the ttsim submodule into $(LIBTTSIM).
 libttsim:
-	mkdir -p $(LIBTTSIM_DIR) && cd $(LIBTTSIM_DIR) && rm -f libttsim.so \
-		&& curl -L -o libttsim.so https://github.com/tenstorrent/ttsim/releases/download/v1.17.0/libttsim_$(TTSIM_CHIP).so
+	cd $(TTSIM_DIR) && ./make.py --inherit-env src/_out/$(TTSIM_CHIP)/libttsim.so
 
 ## --- Python packages --------------------------------------------------------
 
@@ -105,4 +101,4 @@ all: conda-packages
 
 clean:
 	-$(MAKE) -C ttsim_bm clean
-	rm -rf $(TTSIM_PY_SIM)/dist $(TTSIM_PY_SYS)/dist
+	rm -rf $(TTSIM_PY_SIM)/dist $(TTSIM_PY_SYS)/dist $(TTSIM_DIR)/src/_out

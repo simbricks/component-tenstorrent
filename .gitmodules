@@ -1,0 +1,3 @@
+[submodule "ttsim"]
+	path = ttsim
+	url = https://github.com/simbricks/ttsim.git

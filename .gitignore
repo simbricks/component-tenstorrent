@@ -5,4 +5,3 @@ out/
 dist/
 ttsim_bm/simb_ttsim_bm
 *.egg-info/
-libttsim/

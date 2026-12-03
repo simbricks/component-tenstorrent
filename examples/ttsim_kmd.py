@@ -52,7 +52,7 @@ from simbricks.utils import base as utils_base
 _HERE = os.path.dirname(os.path.abspath(__file__))
 
 TTSIM_LIB = os.path.normpath(
-    os.path.join(_HERE, "..", "libttsim", "libttsim.so")
+    os.path.join(_HERE, "..", "ttsim", "src", "_out", "wh", "libttsim.so")
 )
 
 #: Run the device and the host in lockstep. Off here: `libttsim` is a functional
