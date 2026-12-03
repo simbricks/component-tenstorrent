@@ -21,6 +21,9 @@
 
 from __future__ import annotations
 
+import os
+import shutil
+
 import typing_extensions as tpe
 
 from simbricks.components.tenstorrent.system import ttsim as tt_sys
@@ -35,19 +38,21 @@ from simbricks.utils import base as utils_base
 class TTSimDevSim(pcidev.PCIDevSim):
     """Runs Tenstorrent's ttsim as a SimBricks PCIe device simulator.
 
-    The adapter binary (`simb_ttsim_bm`) dlopens `libttsim.so` at runtime, so a
-    single binary serves every chip build; `lib_path` selects which one.
+    The adapter binary (`simb_ttsim_bm`) dlopens `libttsim.so` at runtime and
+    reads the PCI layout from it, so a single binary serves every chip build;
+    `lib_path` selects which one.
     """
 
     def __init__(
         self,
         simulation: sim_base.Simulation,
-        lib_path: str,
+        lib_path: str | None = None,
         name: str = "",
     ) -> None:
         super().__init__(simulation=simulation, executable="simb_ttsim_bm", name=name)
-        #: Path to libttsim.so, e.g. ttsim/src/_out/release_wh/libttsim.so.
-        self.lib_path: str = lib_path
+        #: Path to libttsim.so, e.g. ttsim/src/_out/wh/libttsim.so. If None, the
+        #: libttsim_<chip>.so installed next to the adapter, in ../lib.
+        self.lib_path: str | None = lib_path
         #: Device clock. The chip reports a 1000 MHz AICLK, so one step of
         #: libttsim_clock is 1 ns by default.
         self.clock_freq_mhz: int = 1000
@@ -108,7 +113,7 @@ class TTSimDevSim(pcidev.PCIDevSim):
         )
 
         cmd = f"{self._executable} {params_url} {self._start_tick}"
-        cmd += f" --lib {self.lib_path}"
+        cmd += f" --lib {self.lib_path or self._installed_lib(accel.chip)}"
         cmd += f" --clock-freq-mhz {self.clock_freq_mhz}"
         cmd += f" --max-batch-clocks {self.max_batch_clocks}"
         if self.bar4_size is not None:
@@ -117,3 +122,14 @@ class TTSimDevSim(pcidev.PCIDevSim):
             cmd += " " + self.extra_args
 
         return cmd
+
+    def _installed_lib(self, chip: str) -> str:
+        exe = shutil.which(self._executable)
+        if exe is None:
+            raise RuntimeError(f"{self._executable} not found on PATH")
+        lib = os.path.normpath(
+            os.path.join(os.path.dirname(exe), "..", "lib", f"libttsim_{chip}.so")
+        )
+        if not os.path.isfile(lib):
+            raise RuntimeError(f"{lib} not found; set TTSimDevSim.lib_path")
+        return lib

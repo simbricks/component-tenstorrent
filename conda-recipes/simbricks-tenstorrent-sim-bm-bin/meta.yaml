@@ -36,6 +36,9 @@ requirements:
     - {{ compiler('cxx') }}
     - {{ stdlib('c') }}
     - make
+    # ttsim's make.py calls plain g++ and python3.
+    - gxx {{ cxx_compiler_version }}.*
+    - python >=3.9
 
   host:
     # Provides simbricks/**.h plus libparser.a / libpcie.a / libbase.a.
@@ -49,14 +52,15 @@ requirements:
 
 about:
   home: {{ homepage }}
-  license: MIT
-  license_family: MIT
-  license_file: ../../LICENSE
+  license: MIT AND Apache-2.0
+  license_file:
+    - ../../LICENSE
+    - ../../ttsim/LICENSE
+    - ../../ttsim/NOTICE
   summary: SimBricks PCIe adapter for Tenstorrent's ttsim chip model.
   description: |
-    Presents Tenstorrent's libttsim.so as a SimBricks PCIe device. The library
-    itself is not bundled: the adapter dlopens whichever libttsim.so it is
-    pointed at, so one binary serves every chip build (wh, bh, wh_x2, ...).
-    Build it from https://github.com/tenstorrent/ttsim or use the binaries
-    published on that project's releases page.
+    Presents Tenstorrent's libttsim.so as a SimBricks PCIe device. The adapter
+    reads the PCI layout from the library at startup, so one binary serves
+    every chip build. Ships libttsim_wh.so and libttsim_bh.so in lib/, built
+    from https://github.com/tenstorrent/ttsim (Apache-2.0).
   dev_url: {{ github_org }}

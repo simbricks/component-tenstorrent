@@ -12,14 +12,15 @@ TT-Metalium, or TinyLlama compiled by TT-Forge.
 
 For ttsim itself — what it models, how to build it — see [its repository](https://github.com/tenstorrent/ttsim).
 This README only covers what is specific to the SimBricks integration. The chip model, `libttsim.so`, is
-**not** bundled or modified, and it knows nothing about SimBricks: the adapter `dlopen`s it at runtime and
-translates between its `libttsim_*` C ABI and the SimBricks PCIe protocol. See
-[How the adapter works](#how-the-adapter-works).
+built from ttsim's sources in the `ttsim/` submodule and knows nothing about SimBricks: the adapter
+`dlopen`s it at runtime, reads the PCI layout from it, and translates between its `libttsim_*` C ABI and the
+SimBricks PCIe protocol. See [How the adapter works](#how-the-adapter-works).
 
 ## Layout
 
 | Path | Description |
 |---|---|
+| `ttsim/` | Git submodule with ttsim's sources. `make libttsim` builds `libttsim.so` from it. |
 | `ttsim_bm/` | The adapter: SimBricks PCIe protocol ⟷ `libttsim_*` C ABI. Produces `simb_ttsim_bm`. |
 | `ttsim_bm/cxxopts.h` | Vendored [cxxopts](https://github.com/jarro2783/cxxopts) 3.3.1 (MIT, header-only), the adapter's command-line parser. |
 | `ttsim_sys_py/` | Python *system* package (`simbricks-tenstorrent-sys-py`), exposing `simbricks.components.tenstorrent.system`. |
@@ -49,20 +50,18 @@ This repo produces three packages:
   for a `TenstorrentAccel`. It builds on the system package (both live in the shared
   `simbricks.components.tenstorrent` namespace) and pins it with `==` to the co-built version.
 - **`simbricks-tenstorrent-sim-bm-bin`** — the compiled adapter, installed as **`simb_ttsim_bm` in
-  `$PREFIX/bin`**. That name is not incidental: `TTSimDevSim` passes `executable="simb_ttsim_bm"` and the
-  binary is resolved through `PATH`. The package depends on both python packages at the same version, so
-  installing the simulator also pulls in its orchestration glue. It is built for Wormhole; see
-  [Status and known issues](#status-and-known-issues).
+  `$PREFIX/bin`**, plus `libttsim_wh.so` and `libttsim_bh.so` in `$PREFIX/lib`, built from the `ttsim/`
+  submodule. The adapter name is not incidental: `TTSimDevSim` passes `executable="simb_ttsim_bm"` and the
+  binary is resolved through `PATH`; without a `lib_path`, `TTSimDevSim` uses the `libttsim_<chip>.so` in
+  the `lib/` next to it. The package depends on both python packages at the same version, so installing the
+  simulator also pulls in its orchestration glue. It carries ttsim's Apache-2.0 license alongside this
+  repo's MIT license.
 
 The `bm` in the names is the *flavor* — a behavioral model. ttsim is functional, not cycle-accurate.
 
-Two things are deliberately **not** packaged:
-
-- **`libttsim.so`.** The adapter loads whichever build it is pointed at (`TTSimDevSim(lib_path=...)`).
-  Download a release with `make libttsim` (see [Prerequisites](#prerequisites)) or build it from ttsim's
-  sources.
-- **An image-build backend.** The layers in `image` apply to any SimBricks layered disk image. The examples
-  use `GuestfsImage` from `simbricks-imagebuild-guestfs`, which has to be installed alongside.
+An image-build backend is deliberately **not** packaged. The layers in `image` apply to any SimBricks
+layered disk image. The examples use `GuestfsImage` from `simbricks-imagebuild-guestfs`, which has to be
+installed alongside.
 
 External dependencies that are *not* built here — `simbricks-lib` (needed to build the adapter) and
 `simbricks-orchestration` / `simbricks-utils` (runtime deps of the python packages) — are resolved
@@ -74,10 +73,11 @@ build via the Makefile's `SIMB_CONDA_CHANNEL`). You do **not** need to install t
 - A conda installation with `conda build` available. The easiest path is the bundled dev container
   (`.devcontainer/conda-build/`), based on the SimBricks `conda-build-env` image — "Reopen in Container" in
   VS Code and everything is ready. On creation it also installs `simbricks-lib`, `simbricks-local`,
-  `simbricks-qemu-sim-bin`, `simbricks-imagebuild-guestfs` and libguestfs, which covers the examples too.
-- If not using the dev container: a C++17 toolchain and `make`.
-- A `libttsim.so` for the chip you simulate. `make libttsim` downloads ttsim's v1.17.0 release build into
-  `libttsim/`, which is where the examples look:
+  `simbricks-qemu-sim-bin`, `simbricks-imagebuild-guestfs` and libguestfs, which covers the examples too,
+  and builds the Wormhole `libttsim.so`.
+- If not using the dev container: a C++20 toolchain, Python 3.9+ and `make`.
+- A `libttsim.so` for the chip you simulate. `make libttsim` initializes the `ttsim/` submodule if needed
+  and builds the library into `ttsim/src/_out/<chip>/libttsim.so`, which is where the examples look:
 
   ```sh
   make libttsim TTSIM_CHIP=wh     # or bh
@@ -109,7 +109,7 @@ Each example builds its guest image as part of the run: the runner downloads a S
 from the SimBricks image registry and applies this repo's layers to it offline with `virt-customize` (see
 [Guest software and disk images](#guest-software-and-disk-images)). Built images are cached by content in
 `<workdir>/.image-cache` (override with `--image-cache-dir`), so only the first run pays for the build. All
-three expect a Wormhole `libttsim/libttsim.so` (`make libttsim TTSIM_CHIP=wh`).
+three expect a Wormhole `ttsim/src/_out/wh/libttsim.so` (`make libttsim TTSIM_CHIP=wh`).
 
 `examples/ttsim_kmd.py` boots a guest that binds the device with tt-kmd:
 
@@ -227,21 +227,20 @@ guest does not, since everything it runs is installed at build time.
 
 ## How the adapter works
 
-### BAR translation, not config forwarding
+### BAR discovery and translation
 
-`libttsim` keeps fixed internal BAR bases and decodes accesses by absolute physical address; SimBricks
-assigns BARs host-side and delivers `(bar, offset)`. The adapter declares the sizes in its device intro and
-translates `(bar, offset) → base + offset`. Config space is only ever **read** — writing it would move
-`libttsim`'s bases out from under the translation, and the ABI documents config writes as fatal anyway.
+`libttsim` decodes accesses by absolute physical address against the BARs programmed in its config space;
+SimBricks assigns BARs host-side and delivers `(bar, offset)`. At startup the adapter sizes each BAR the
+standard PCI way — write all-ones, read the mask back, restore the original — and declares what it found,
+including the 64-bit and prefetchable flags, in its device intro. From then on it translates
+`(bar, offset) → base + offset` and never writes config space again. Nothing about the chip is compiled in,
+so one adapter binary serves every single-chip build. What the current builds report:
 
-The BAR sizes are looked up by the device ID read back from config space. The BAR2 *base*, however, differs
-between the chip builds and is fixed when the adapter is compiled, by `TTSIM_CHIP`:
-
-| BAR | Base (`wh`) | Base (`bh`) | Size (`wh`) | Size (`bh`) |
-|---|---|---|---|---|
-| 0 | `0x1_0000_0000` | `0x1_0000_0000` | 512 MiB | 512 MiB |
-| 2 | `0x0_C000_0000` | `0x1_2000_0000` | 1 MiB | 1 MiB |
-| 4 | `0x8_0000_0000` | `0x8_0000_0000` | 32 MiB | 32 GiB |
+| BAR | Base (`wh`) | Base (`bh`) | Size (`wh`) | Size (`bh`) | Type (`wh`) | Type (`bh`) |
+|---|---|---|---|---|---|---|
+| 0 | `0x1_0000_0000` | `0x1_0000_0000` | 512 MiB | 512 MiB | 64-bit, prefetchable | 64-bit, prefetchable |
+| 2 | `0x0_C000_0000` | `0x1_2000_0000` | 1 MiB | 1 MiB | 32-bit | 64-bit, prefetchable |
+| 4 | `0x8_0000_0000` | `0x8_0000_0000` | 32 MiB | 32 GiB | 64-bit, prefetchable | 64-bit, prefetchable |
 
 The chip advertises **no interrupts** (`interrupt_pin = 0`, no capability list, no MSI/MSI-X), so the
 adapter never sends an interrupt message; guest software polls. The one capability the guest does see is a
@@ -286,10 +285,10 @@ may be given in hex (`0x…`), and `simb_ttsim_bm --help` prints the full list:
 
 | Option | Default | `TTSimDevSim` attribute | Purpose |
 |---|---|---|---|
-| `--lib PATH` | *(required)* | `lib_path` | The `libttsim.so` to load. |
+| `--lib PATH` | *(required)* | `lib_path` | The `libttsim.so` to load. `TTSimDevSim` defaults to `../lib/libttsim_<chip>.so` relative to the adapter. |
 | `--clock-freq-mhz N` | `1000` | `clock_freq_mhz` | Device clock; sets the simulated time per `libttsim_clock` step. |
 | `--max-batch-clocks N` | `500` | `max_batch_clocks` | Clock steps per batch in unsynchronized runs. Larger is faster but services MMIO less promptly. |
-| `--bar4-size N` | the chip's | `bar4_size` | Override BAR4's size, in bytes. |
+| `--bar4-size N` | as reported | `bar4_size` | Override BAR4's size, in bytes. |
 | `--progress-secs S` | `10` | — | Seconds between progress lines on stderr; `0` disables them. |
 
 Anything in `TTSimDevSim.extra_args` is appended verbatim, e.g. `dev_sim.extra_args = "--progress-secs 0"`.
@@ -304,22 +303,21 @@ changing.
 ### Adapter
 
 ```sh
-# Build ttsim_bm/simb_ttsim_bm for TTSIM_CHIP (this is also what a bare `make`
-# does). Point the SimBricks include/lib dirs at your env (e.g. your conda
-# prefix) so it can link.
-make ttsim-build TTSIM_CHIP=wh \
+# Build libttsim for TTSIM_CHIP and ttsim_bm/simb_ttsim_bm (this is also what
+# a bare `make` does). Point the SimBricks include/lib dirs at your env (e.g.
+# your conda prefix) so it can link.
+make ttsim-build \
     SIMBRICKS_INC_DIR="$CONDA_PREFIX/include" \
     SIMBRICKS_LIB_DIR="$CONDA_PREFIX/lib"
 
-# Install it as $(PREFIX)/bin/simb_ttsim_bm. This builds first, so pass the
-# same variables as above.
+# Install the adapter as $(PREFIX)/bin/simb_ttsim_bm and the library as
+# $(PREFIX)/lib/libttsim_$(TTSIM_CHIP).so. This builds first, so pass the same
+# variables as above.
 make ttsim-install PREFIX=/path/to/prefix ...
 
 # Reset the build.
 make clean
 ```
-
-Changing `TTSIM_CHIP` does not by itself trigger a rebuild; run `make clean` when switching chips.
 
 The dev container appends `ttsim_bm/` to `PATH`, so there a fresh `make ttsim-build` is what `TTSimDevSim`
 runs, with no install step — unless `simbricks-tenstorrent-sim-bm-bin` is installed too, which comes first
@@ -337,9 +335,9 @@ make ttsim-python-develop
 
 | Target | Description |
 |---|---|
-| `ttsim-build` (default) | Build the adapter binary for `$(TTSIM_CHIP)`. |
-| `ttsim-install` | Install the adapter into `$(PREFIX)/bin/simb_ttsim_bm` (builds `ttsim-build` first). |
-| `libttsim` | Download ttsim's v1.17.0 `libttsim.so` for `$(TTSIM_CHIP)` into `$(LIBTTSIM_DIR)`. |
+| `ttsim-build` (default) | Build `libttsim` for `$(TTSIM_CHIP)` and the adapter binary. |
+| `ttsim-install` | Install the adapter as `$(PREFIX)/bin/simb_ttsim_bm` and the library as `$(PREFIX)/lib/libttsim_$(TTSIM_CHIP).so` (builds `ttsim-build` first). |
+| `libttsim` | Build `ttsim/src/_out/$(TTSIM_CHIP)/libttsim.so` from the `ttsim/` submodule, initializing it if needed. |
 | `all` | Build all conda packages (alias for `conda-packages`). |
 | `conda-packages` | Build all three conda packages in dependency order. |
 | `ttsim-sys-py-conda` | Build the `simbricks-tenstorrent-sys-py` conda package. |
@@ -347,14 +345,13 @@ make ttsim-python-develop
 | `ttsim-sim-bm-bin-conda` | Build the `simbricks-tenstorrent-sim-bm-bin` conda package. |
 | `ttsim-python-develop` | Editable (`pip install -e`) installs of both python packages. |
 | `pypi-build` / `pypi-publish` | Build / publish the python wheels with poetry. |
-| `clean` | Remove the adapter's build artifacts and the python `dist/` dirs. |
+| `clean` | Remove the adapter's build artifacts, the python `dist/` dirs and ttsim's `src/_out/`. |
 
 ### Useful variables
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `TTSIM_CHIP` | `wh` | Chip to build the adapter for (`wh` or `bh`; selects the BAR layout), and which `libttsim.so` `make libttsim` downloads. |
-| `LIBTTSIM_DIR` | `$(CURDIR)/libttsim` | Where `make libttsim` puts `libttsim.so`. |
+| `TTSIM_CHIP` | `wh` | Which `libttsim.so` `make libttsim` builds and `make ttsim-install` installs (`wh` or `bh`). |
 | `PREFIX` | `$(pwd)/out` | Install prefix for `ttsim-install`. |
 | `SIMBRICKS_INC_DIR` | `$(PREFIX)/include` | SimBricks headers for the adapter build. |
 | `SIMBRICKS_LIB_DIR` | `$(PREFIX)/lib` | SimBricks static libs (`libparser.a`, `libpcie.a`, `libbase.a`) the adapter links against. |
@@ -387,7 +384,7 @@ tt_image.add_tt_kmd(image)
 host.add_disk(image)
 host.add_disk(disk_images.LinuxConfigDiskImage(system, host))
 
-accel = tt_sys.TenstorrentAccel(system, chip="wh")   # must match the libttsim.so build
+accel = tt_sys.TenstorrentAccel(system, chip="wh")
 host_if = sys_pcie.PCIeHostInterface(host)
 host.add_if(host_if)
 sys_pcie.PCIeChannel(host=host_if, dev=accel._pci_if)
@@ -395,7 +392,7 @@ sys_pcie.PCIeChannel(host=host_if, dev=accel._pci_if)
 simulation = sim_base.Simulation(name="ttsim", system=system)
 host_sim = qemu_sim.QemuSim(simulation)
 host_sim.add(host)
-dev_sim = tt_bm.TTSimDevSim(simulation, lib_path="/path/to/libttsim.so")
+dev_sim = tt_bm.TTSimDevSim(simulation)   # or lib_path="/path/to/libttsim.so"
 dev_sim.add(accel)
 
 instantiations = [inst_helpers.simple_instantiation(simulation)]
@@ -406,10 +403,6 @@ Complete, runnable experiments are in [`examples/`](examples/); see
 
 ## Status and known issues
 
-- **The adapter binary is built per chip.** BAR2's base differs between Wormhole and Blackhole and is a
-  compile-time choice (`TTSIM_CHIP`), so an adapter has to be paired with a `libttsim.so` for the same chip.
-  The `simbricks-tenstorrent-sim-bm-bin` conda package is built for `wh`; build from source with
-  `TTSIM_CHIP=bh` for Blackhole.
 - **Blackhole** is implemented (device ID `0xB140`), but only Wormhole is exercised by the examples. Its
   32 GiB BAR4 needs adequate guest MMIO space.
 - **Single chip only.** Multi-chip builds (`wh_x2`, …) expose several PCI devices through one library; the
