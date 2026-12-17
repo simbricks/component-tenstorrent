@@ -33,16 +33,19 @@ namespace {
 /* dlsym returns void*; converting that to a function pointer is not strictly
  * conforming C++ but is the documented POSIX idiom and what every dlopen user
  * does. Funnel it through one place so the cast is auditable. */
+enum class Need { kRequired, kOptional, kQuiet };
+
 template <typename Fn>
-bool Resolve(void *handle, const char *name, Fn *out, bool required) {
+bool Resolve(void *handle, const char *name, Fn *out, Need need) {
   dlerror();
   void *sym = dlsym(handle, name);
   const char *err = dlerror();
+  bool required = need == Need::kRequired;
   if (sym == nullptr || err != nullptr) {
     if (required) {
       fprintf(stderr, "libttsim: required symbol '%s' not found: %s\n", name,
               err ? err : "(null)");
-    } else {
+    } else if (need == Need::kOptional) {
       fprintf(stderr, "libttsim: note: optional symbol '%s' not present\n",
               name);
     }
@@ -68,22 +71,45 @@ bool LibTtsimLoad(struct LibTtsim *lib, const char *path) {
   }
 
   bool ok = true;
-  ok &= Resolve(lib->handle, "libttsim_init", &lib->init, true);
-  ok &= Resolve(lib->handle, "libttsim_exit", &lib->exit, true);
+  ok &= Resolve(lib->handle, "libttsim_init", &lib->init, Need::kRequired);
+  ok &= Resolve(lib->handle, "libttsim_exit", &lib->exit, Need::kRequired);
   ok &= Resolve(lib->handle, "libttsim_set_pci_dma_mem_callbacks",
-                &lib->set_pci_dma_mem_callbacks, true);
+                &lib->set_pci_dma_mem_callbacks, Need::kRequired);
   ok &= Resolve(lib->handle, "libttsim_pci_config_rd32", &lib->pci_config_rd32,
-                true);
+                Need::kRequired);
   ok &= Resolve(lib->handle, "libttsim_pci_config_wr32", &lib->pci_config_wr32,
-                true);
+                Need::kRequired);
   ok &= Resolve(lib->handle, "libttsim_pci_mem_rd_bytes",
-                &lib->pci_mem_rd_bytes, true);
+                &lib->pci_mem_rd_bytes, Need::kRequired);
   ok &= Resolve(lib->handle, "libttsim_pci_mem_wr_bytes",
-                &lib->pci_mem_wr_bytes, true);
-  ok &= Resolve(lib->handle, "libttsim_clock", &lib->clock, true);
+                &lib->pci_mem_wr_bytes, Need::kRequired);
+  ok &= Resolve(lib->handle, "libttsim_clock", &lib->clock, Need::kRequired);
 
-  Resolve(lib->handle, "libttsim_tile_rd_bytes", &lib->tile_rd_bytes, false);
-  Resolve(lib->handle, "libttsim_tile_wr_bytes", &lib->tile_wr_bytes, false);
+  Resolve(lib->handle, "libttsim_tile_rd_bytes", &lib->tile_rd_bytes,
+          Need::kOptional);
+  Resolve(lib->handle, "libttsim_tile_wr_bytes", &lib->tile_wr_bytes,
+          Need::kOptional);
+
+  /* Libraries older than the runtime topology API lack all five. */
+  Resolve(lib->handle, "libttsim_set_chip_identity", &lib->set_chip_identity,
+          Need::kQuiet);
+  Resolve(lib->handle, "libttsim_set_eth_peer", &lib->set_eth_peer,
+          Need::kQuiet);
+  Resolve(lib->handle, "libttsim_set_eth_callbacks", &lib->set_eth_callbacks,
+          Need::kQuiet);
+  Resolve(lib->handle, "libttsim_eth_rx_data", &lib->eth_rx_data, Need::kQuiet);
+  Resolve(lib->handle, "libttsim_eth_rx_reg_wr", &lib->eth_rx_reg_wr,
+          Need::kQuiet);
+  int n_topology = !!lib->set_chip_identity + !!lib->set_eth_peer +
+                   !!lib->set_eth_callbacks + !!lib->eth_rx_data +
+                   !!lib->eth_rx_reg_wr;
+  if (n_topology != 0 && n_topology != 5) {
+    fprintf(stderr,
+            "libttsim: '%s' exports only %d of the 5 runtime topology "
+            "symbols\n",
+            path, n_topology);
+    ok = false;
+  }
 
   if (!ok) {
     LibTtsimUnload(lib);

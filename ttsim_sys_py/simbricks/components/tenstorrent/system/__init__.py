@@ -19,6 +19,22 @@
 # TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
 # SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
+from .cards import (
+    N150,
+    N300,
+    P150,
+    P300,
+    TenstorrentCard,
+    TenstorrentChip,
+    TopologyError,
+    TTLinkChannel,
+    TTLinkInterface,
+    assign_topology,
+    cable,
+    quietbox2,
+    t3000,
+    topology_file_text,
+)
 from .ttsim import (
     TT_CHIPS,
     TenstorrentAccel,
@@ -27,6 +43,20 @@ from .ttsim import (
 )
 
 __all__ = [
+    "N150",
+    "N300",
+    "P150",
+    "P300",
+    "TenstorrentCard",
+    "TenstorrentChip",
+    "TopologyError",
+    "TTLinkChannel",
+    "TTLinkInterface",
+    "assign_topology",
+    "cable",
+    "quietbox2",
+    "t3000",
+    "topology_file_text",
     "TenstorrentAccel",
     "TenstorrentLinuxHost",
     "TenstorrentUserspaceHost",

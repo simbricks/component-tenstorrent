@@ -8,7 +8,8 @@ guest — all shipped as conda packages so users install only the piece they nee
 
 With it, a simulated host boots Linux, binds the accelerator with Tenstorrent's real kernel driver
 (tt-kmd), and runs unmodified Tenstorrent software on it: a PyTorch matmul through ttnn and
-TT-Metalium, or TinyLlama compiled by TT-Forge.
+TT-Metalium, or TinyLlama compiled by TT-Forge. Multi-chip systems (n300, T3000, QuietBox 2, or your
+own cabling of cards) run with one ttsim process per chip; see [Multi-chip systems](#multi-chip-systems).
 
 For ttsim itself — what it models, how to build it — see [its repository](https://github.com/tenstorrent/ttsim).
 This README only covers what is specific to the SimBricks integration. The chip model, `libttsim.so`, is
@@ -22,11 +23,15 @@ SimBricks PCIe protocol. See [How the adapter works](#how-the-adapter-works).
 |---|---|
 | `ttsim/` | Git submodule with ttsim's sources. `make libttsim` builds `libttsim.so` from it. |
 | `ttsim_bm/` | The adapter: SimBricks PCIe protocol ⟷ `libttsim_*` C ABI. Produces `simb_ttsim_bm`. |
+| `ttsim_bm/ttlink.{h,cc}`, `ttlink_proto.h` | The eth cables between chips' processes: the TTLink SimBricks protocol and one link's state. |
+| `ttsim_bm/topology.{h,cc}` | Reads a chip's topology file (`--topology`) and applies it through libttsim's runtime topology API. |
 | `ttsim_bm/cxxopts.h` | Vendored [cxxopts](https://github.com/jarro2783/cxxopts) 3.3.1 (MIT, header-only), the adapter's command-line parser. |
 | `ttsim_sys_py/` | Python *system* package (`simbricks-tenstorrent-sys-py`), exposing `simbricks.components.tenstorrent.system`. |
+| `ttsim_sys_py/…/system/cards.py` | Multi-chip systems built from cards: `TenstorrentChip`, `N150`/`N300`/`P150`/`P300`, `t3000()`, `quietbox2()`, `assign_topology()`. |
 | `ttsim_sys_py/…/system/image.py` | The guest image layers: `add_tt_kmd`, `add_tt_metal`, `add_tt_forge`, `add_tiny_llama`. |
 | `ttsim_sys_py/…/system/data/*.sh` | The guest-side install scripts those layers run. Shipped inside the package, so building an image needs no checkout. |
 | `ttsim_sim_bm_py/` | Python *simulation* package (`simbricks-tenstorrent-sim-bm-py`), exposing `simbricks.components.tenstorrent.simulation.behavioral`. |
+| `ttsim_sim_bm_py/…/behavioral/cards.py` | `TTSimCardChipSim`, one ttsim process per chip, and `create_chip_sims()`. |
 | `conda-recipes/simbricks-tenstorrent-sys-py/` | Conda recipe for the noarch system python package. |
 | `conda-recipes/simbricks-tenstorrent-sim-bm-py/` | Conda recipe for the noarch simulation python package. |
 | `conda-recipes/simbricks-tenstorrent-sim-bm-bin/` | Conda recipe for the compiled adapter (`simbricks-tenstorrent-sim-bm-bin`). |
@@ -34,6 +39,7 @@ SimBricks PCIe protocol. See [How the adapter works](#how-the-adapter-works).
 | `examples/ttsim_kmd.py` | Runnable virtual prototype: a guest that binds the device with tt-kmd. |
 | `examples/ttsim_matmul.py` | Runnable virtual prototype: a PyTorch matmul on the device through ttnn. Copies `examples/tt_matmul_demo.py` into the guest as the workload. |
 | `examples/ttsim_tiny_llama.py` | Runnable virtual prototype: Tenstorrent's TinyLlama demo on the device through TT-Forge. |
+| `examples/ttsim_cards.py` | Runnable virtual prototype: a multi-chip system (`TTSIM_SYSTEM=n300`, `t3000`, …), whose chips the guest enumerates with ttnn (`examples/tt_cards_demo.py`). |
 | `Makefile` | Top-level driver for the builds below. |
 | `.devcontainer/conda-build/` | VS Code dev container providing a ready-to-use conda build environment. |
 
@@ -170,6 +176,66 @@ All examples run unsynchronized: `libttsim` is a *functional* model, so a lockst
 without buying accuracy. Set `SYNC = True` in an example for a synchronized run, and treat any timing as
 approximate either way.
 
+## Multi-chip systems
+
+A multi-chip system is described the way it is built: cards, each holding one or two chips, and eth cables
+between the chips' ports. Every chip then runs in its own `simb_ttsim_bm` process on a *topology-free*
+libttsim build (`wh_dist`, `bh_dist`), each cable is a SimBricks channel between two of those processes,
+and the host gets one PCIe link per chip that has one. Nothing about the system is compiled into ttsim:
+Python derives each chip's identity and eth peers and hands them to its process as a topology file.
+
+```python
+from simbricks.components.tenstorrent.simulation.behavioral import cards as tt_card_sims
+from simbricks.components.tenstorrent.system import cards as tt_cards
+
+chips = tt_cards.t3000(system)            # or tt_cards.N300(system).chips, tt_cards.quietbox2(system), ...
+for chip in chips:
+    if chip.has_pcie:                     # one PCIe link from the host per chip that has one
+        host_if = sys_pcie.PCIeHostInterface(host)
+        host.add_if(host_if)
+        sys_pcie.PCIeChannel(host=host_if, dev=chip.pci_if)
+tt_card_sims.create_chip_sims(simulation, chips)   # assigns the topology, one simulator per chip
+```
+
+| Card | Chips | On PCIe |
+|---|---|---|
+| `N150` | `chip` (Wormhole) | yes |
+| `N300` | `left`, `right` (Wormhole), cabled on the card | `left` only; `right` is reached over eth through it |
+| `P150` | `chip` (Blackhole) | yes |
+| `P300` | `loc0`, `loc1` (Blackhole), cabled on the card | both |
+
+Chips have named ports (`chip.port("eth14_15")`), and `tt_cards.cable(a, b)` connects two of them; lane
+*i* at one end meets lane *i* at the other. `t3000()` (four n300) and `quietbox2()` (two p300) cable
+cards exactly like ttsim's compiled-in `wh_x8` and `bh_x4` systems, so every chip's topology equals the
+compiled one. Other cablings follow the same rules: chip ids go to the PCIe chips first,
+Wormhole chips get mesh coordinate `(chip_id, 0)` unless pinned (`chip.mesh = (x, y)`), and
+`assign_topology()` refuses a system ttsim cannot run, such as a Wormhole chip more than one cable away from
+a chip on PCIe.
+
+```sh
+make libttsim TTSIM_CHIP=wh               # builds wh and wh_dist
+TTSIM_SYSTEM=n300 simbricks-run --verbose --force --global-input-dir /global_input \
+    --workdir /tmp/ttc examples/ttsim_cards.py
+```
+
+```
+TTSIM CARDS: 2 devices, 1 on PCIe (enumerated in ...)
+TTSIM CARDS: PASS devices=2/2 pcie=1/1 opened=2/2
+```
+
+Keep the work directory short: the SimBricks sockets live under it, and a Unix socket path is limited to
+107 bytes. `examples/ttsim_cards.py` also builds `n150`, `p150`, `p300`, `two-n300`, `t3000` and `quietbox2`.
+
+Multi-chip systems need two changes to SimBricks' orchestration that are not in 0.6.0: interface types
+defined outside SimBricks name their own socket kind (`Interface.SOCK_QUEUE_TYPE`), and unconnected
+interfaces, such as a chip's unused ports, get no socket. Until they are released, install the orchestration
+package from a SimBricks checkout with them (branch `custom-channel-sockpath`):
+
+```sh
+pip uninstall -y simbricks-orchestration
+pip install --no-deps -e /path/to/simbricks/symphony/orchestration
+```
+
 ## Guest software and disk images
 
 The guest has to carry Tenstorrent's software: the tt-kmd kernel module for every use, and a user-mode
@@ -272,10 +338,11 @@ can need its attention before then.
 
 ### Command line
 
-`TTSimDevSim` builds the adapter's command line. To run it by hand:
+`TTSimDevSim` builds the adapter's command line (`TTSimCardChipSim` for a chip of a multi-chip system). To
+run it by hand:
 
 ```
-simb_ttsim_bm PCI-PARAMS-URL [START-TICK] --lib PATH [OPTION...]
+simb_ttsim_bm [PCI-PARAMS-URL [START-TICK]] --lib PATH [--topology FILE --link TILES=URL...] [OPTION...]
 ```
 
 `PCI-PARAMS-URL` is the SimBricks interface specification
@@ -290,6 +357,14 @@ may be given in hex (`0x…`), and `simb_ttsim_bm --help` prints the full list:
 | `--max-batch-clocks N` | `500` | `max_batch_clocks` | Clock steps per batch in unsynchronized runs. Larger is faster but services MMIO less promptly. |
 | `--bar4-size N` | as reported | `bar4_size` | Override BAR4's size, in bytes. |
 | `--progress-secs S` | `10` | — | Seconds between progress lines on stderr; `0` disables them. |
+| `--topology FILE` | — | *(written by `TTSimCardChipSim`)* | The chip's identity and eth peers, for a topology-free build (`*_dist`), which requires it. |
+| `--link TILES=URL` | — | *(one per cabled port)* | An eth cable: this chip's eth tiles on it in lane order, and its SimBricks parameters, e.g. `8,9=listen:…`. Repeatable. |
+| `--start-tick N` | `0` | `_start_tick` | `START-TICK`, for a chip without a PCI parameters url. |
+
+With `--link`, the PCI parameters url is optional: most chips of a system have no host link. When the links
+come up, both ends exchange which chip and eth tiles each is and expects at the other end, and refuse a
+miswired cable. A chip exits when the host or any chip it is cabled to does, and tells its other peers, so a
+whole system stops together.
 
 Anything in `TTSimDevSim.extra_args` is appended verbatim, e.g. `dev_sim.extra_args = "--progress-secs 0"`.
 
@@ -336,8 +411,8 @@ make ttsim-python-develop
 | Target | Description |
 |---|---|
 | `ttsim-build` (default) | Build `libttsim` for `$(TTSIM_CHIP)` and the adapter binary. |
-| `ttsim-install` | Install the adapter as `$(PREFIX)/bin/simb_ttsim_bm` and the library as `$(PREFIX)/lib/libttsim_$(TTSIM_CHIP).so` (builds `ttsim-build` first). |
-| `libttsim` | Build `ttsim/src/_out/$(TTSIM_CHIP)/libttsim.so` from the `ttsim/` submodule, initializing it if needed. |
+| `ttsim-install` | Install the adapter as `$(PREFIX)/bin/simb_ttsim_bm` and the libraries as `$(PREFIX)/lib/libttsim_$(TTSIM_CHIP).so` and `libttsim_$(TTSIM_CHIP)_dist.so` (builds `ttsim-build` first). |
+| `libttsim` | Build `ttsim/src/_out/$(TTSIM_CHIP)/libttsim.so` and its topology-free sibling `$(TTSIM_CHIP)_dist` from the `ttsim/` submodule, initializing it if needed. |
 | `all` | Build all conda packages (alias for `conda-packages`). |
 | `conda-packages` | Build all three conda packages in dependency order. |
 | `ttsim-sys-py-conda` | Build the `simbricks-tenstorrent-sys-py` conda package. |
@@ -405,8 +480,9 @@ Complete, runnable experiments are in [`examples/`](examples/); see
 
 - **Blackhole** is implemented (device ID `0xB140`), but only Wormhole is exercised by the examples. Its
   32 GiB BAR4 needs adequate guest MMIO space.
-- **Single chip only.** Multi-chip builds (`wh_x2`, …) expose several PCI devices through one library; the
-  adapter presents device 0.
+- **Multi-chip** runs one process per chip ([Multi-chip systems](#multi-chip-systems)). `TTSimDevSim` with a
+  compiled-in multi-chip build (`wh_x2`, …) still presents only device 0. Eth tunneling reaches chips one
+  cable from a PCIe chip, as in ttsim's own systems.
 - **Fatal errors.** Any `libttsim` contract violation prints a diagnostic and `_Exit(1)`s the whole adapter
   process; there is no way to catch it. The adapter validates BAR ranges and access sizes at its boundary so
   the common cases produce a readable message first.

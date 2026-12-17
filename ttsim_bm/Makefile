@@ -34,7 +34,7 @@ DEPFLAGS   = -MMD -MP
 CPPFLAGS  += -I$(SIMBRICKS_INC_DIR) $(EXTRA_CPPFLAGS)
 CXXFLAGS  += -Wall -Wextra -Wno-unused-parameter -O3 -fPIC -std=gnu++17 $(EXTRA_CXXFLAGS)
 
-SRCS := ttsim_bm.cc libttsim_abi.cc
+SRCS := ttsim_bm.cc libttsim_abi.cc topology.cc ttlink.cc
 OBJS := $(SRCS:.cc=.o)
 BIN  := simb_ttsim_bm
 

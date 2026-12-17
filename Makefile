@@ -42,6 +42,8 @@ BASE_BUILD_CMD    := conda build $(SIMB_CONDA_CHANNEL) -m conda-recipes/conda_bu
 TTSIM_DIR         := ttsim
 TTSIM_CHIP        ?= bh
 LIBTTSIM          := $(TTSIM_DIR)/src/_out/$(TTSIM_CHIP)/libttsim.so
+# The chip's topology-free build, for one chip of a multi-chip system
+LIBTTSIM_DIST     := $(TTSIM_DIR)/src/_out/$(TTSIM_CHIP)_dist/libttsim.so
 
 .PHONY: all \
         ttsim-build ttsim-install \
@@ -61,12 +63,14 @@ ttsim-install: ttsim-build
 	$(MAKE) -C ttsim_bm install-ttsim PREFIX="$(PREFIX)"
 	install -d $(PREFIX)/lib
 	install -m 755 $(LIBTTSIM) $(PREFIX)/lib/libttsim_$(TTSIM_CHIP).so
+	install -m 755 $(LIBTTSIM_DIST) $(PREFIX)/lib/libttsim_$(TTSIM_CHIP)_dist.so
 
 ## --- libttsim.so ------------------------------------------------------------
 
 # Built from the ttsim submodule into $(LIBTTSIM).
 libttsim:
-	cd $(TTSIM_DIR) && ./make.py --inherit-env src/_out/$(TTSIM_CHIP)/libttsim.so
+	cd $(TTSIM_DIR) && ./make.py --inherit-env src/_out/$(TTSIM_CHIP)/libttsim.so \
+	    src/_out/$(TTSIM_CHIP)_dist/libttsim.so
 
 ## --- Python packages --------------------------------------------------------
 
