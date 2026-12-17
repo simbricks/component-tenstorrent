@@ -22,17 +22,24 @@
  */
 
 /*
- * SimBricks PCIe adapter for Tenstorrent's ttsim.
+ * SimBricks adapter for Tenstorrent's ttsim.
  *
  * Presents libttsim.so as a SimBricks PCIe device: forwards host MMIO into
  * libttsim_pci_mem_{rd,wr}_bytes, services libttsim's DMA callbacks out of the
  * host's memory, and drives simulated time with libttsim_clock.
  *
- * Two properties of libttsim shape the whole file:
+ * For one chip of a multi-chip system (a topology-free libttsim build, with
+ * --topology), it also connects the chip's eth tiles to the other chips' ttsim
+ * processes, one TTLink interface per cable (--link, ttlink.h). The PCIe
+ * interface is then optional: most chips of a system have no host link.
  *
- * 1. It is not reentrant, so it is entered from exactly one place. PollPcie()
- *    never calls into it -- it copies MMIO requests into `mmio_q`, which
- *    DrainDeferredMmio() executes later, with no libttsim call on the stack.
+ * Three properties of libttsim shape the whole file:
+ *
+ * 1. It is not reentrant, so it is entered from exactly one place. Polling
+ *    never calls into it -- PollPcie() copies MMIO requests into `mmio_q` and
+ *    TTLink::Drain() link messages into the link's queue, which
+ *    DrainDeferredMmio() and DeliverLinkMsgs() hand to libttsim later, with no
+ *    libttsim call on the stack.
  *
  * 2. Its DMA callbacks are synchronous, while SimBricks DMA is asynchronous.
  *    DmaPumpUntil() bridges that with a nested poll loop. Safe because libttsim
@@ -41,20 +48,29 @@
  *    host window) and from an MMIO write to the BAR2 doorbell, so the pump has
  *    to work from inside any libttsim call.
  *
+ * 3. Its eth send callbacks are called from inside libttsim_clock too. They
+ *    send at once, stamped with the current time; with the outgoing queue
+ *    full, they wait while draining every interface, which keeps two chips
+ *    waiting on each other's full queues from deadlocking (see ttlink.h).
+ *
  * Corollary: an outgoing message slot must never be held across a libttsim
  * call. Slots are consumed in ring order, so a nested DMA sending slot N+1
  * while we hold an unsent slot N would deadlock the peer on N. Every path
  * completes its libttsim call into a local buffer first, then allocates a slot.
  */
 
+#include <algorithm>
 #include <cinttypes>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <deque>
+#include <memory>
 #include <string>
+#include <vector>
 
 /* Must precede the extern "C" block: the SimBricks headers reach <atomic>
  * through this, and templates cannot have C linkage. */
@@ -67,6 +83,8 @@ extern "C" {
 
 #include "cxxopts.h"
 #include "libttsim_abi.h"
+#include "topology.h"
+#include "ttlink.h"
 
 /******************************************************************************/
 /* Configuration and state */
@@ -95,13 +113,26 @@ struct Bar {
 };
 Bar bars[SIMBRICKS_PROTO_PCIE_NBARS];
 
+/** Whether there is a host PCIe interface: a PCI parameters url was given. */
+bool have_pcie = false;
 struct SimbricksPcieIf pcie_if;
 struct SimbricksBaseIfSHMPool shm_pool;
 
+/** The chip's eth cables, and for each eth tile its cable and lane. */
+std::vector<std::unique_ptr<TTLink>> links;
+TTLink *tile_link[kMaxEthTiles];
+uint8_t tile_lane[kMaxEthTiles];
+
 /** Current simulation time, in picoseconds. */
 uint64_t main_time = 0;
+/** Whether the PCIe interface is synchronized. */
 bool is_sync = false;
-bool exiting = false;
+/** Whether any interface is synchronized, and whether any is not. */
+bool any_sync = false;
+bool any_unsync = false;
+/** Set when a peer terminates or on SIGINT; set from a signal handler. */
+volatile sig_atomic_t exiting = 0;
+/** Whether the interfaces are established. */
 bool link_up = false;
 
 /** Picoseconds of simulated time per libttsim clock step. */
@@ -118,6 +149,8 @@ uint64_t stat_mmio_reads = 0, stat_mmio_writes = 0;
 uint64_t stat_mmio_writes_posted = 0;
 uint64_t stat_dma_reads = 0, stat_dma_writes = 0;
 uint64_t stat_clocks = 0;
+/** Eth sends that had to wait for room in a link's outgoing queue. */
+uint64_t stat_link_waits = 0;
 
 double MonotonicSeconds();
 
@@ -219,6 +252,10 @@ volatile union SimbricksProtoPcieD2H *AllocPcieOut() {
       fprintf(stderr, "ttsim_bm: peer terminated while waiting for queue\n");
       exit(1);
     }
+    /* A chip at the far end of a link may be waiting for us the same way. */
+    for (auto &l : links) {
+      l->Drain();
+    }
   }
   return msg;
 }
@@ -230,14 +267,39 @@ void SendPcieOut(volatile union SimbricksProtoPcieD2H *msg, uint8_t type) {
 /******************************************************************************/
 /* Time */
 
-/** The next timestamp at which SimBricks needs our attention: either an
- * incoming message becomes due, or we owe the peer a sync message. Only
- * meaningful once the incoming queue has been polled dry, because
- * H2DInTimestamp is refreshed as a side effect of polling. */
-uint64_t NextSimbricksDeadline() {
-  uint64_t next_in = SimbricksPcieIfH2DInTimestamp(&pcie_if);
-  uint64_t next_sync = SimbricksPcieIfD2HOutNextSync(&pcie_if);
-  return next_in <= next_sync ? next_in : next_sync;
+/** The next timestamp at which a synchronized interface needs our attention:
+ * an incoming message becomes due, or we owe the peer a sync message.
+ * UINT64_MAX if no interface is synchronized. Only meaningful once the incoming
+ * queues have been polled dry, because the in-timestamps are refreshed as a
+ * side effect of polling.
+ *
+ * `pending`: whether a link message received but not yet delivered counts.
+ * Not while a libttsim call is on the stack: it cannot be delivered then, and
+ * holding time at it would stall the DMA waiting for a later completion. */
+uint64_t NextSimbricksDeadline(bool pending) {
+  uint64_t d = UINT64_MAX;
+  if (have_pcie && is_sync) {
+    d = std::min({d, SimbricksPcieIfH2DInTimestamp(&pcie_if),
+                  SimbricksPcieIfD2HOutNextSync(&pcie_if)});
+  }
+  for (auto &l : links) {
+    if (l->sync()) {
+      d = std::min({d, l->InDeadline(pending), l->OutNextSync()});
+    }
+  }
+  return d;
+}
+
+/** Send the sync messages that are due. A link whose queue is full gets its
+ * sync on a later call: until then its OutNextSync deadline holds time. */
+void OutSyncAll() {
+  if (have_pcie) {
+    while (SimbricksPcieIfD2HOutSync(&pcie_if, main_time)) {
+    }
+  }
+  for (auto &l : links) {
+    l->OutSync(main_time);
+  }
 }
 
 /******************************************************************************/
@@ -331,9 +393,60 @@ bool PollPcie() {
   return true;
 }
 
-/** Drain the incoming queue. */
-void PollPcieAll() {
-  while (PollPcie()) {
+/** Drain the incoming queues. Never calls into libttsim. */
+void PollAll() {
+  if (have_pcie) {
+    while (PollPcie()) {
+    }
+  }
+  for (auto &l : links) {
+    l->Drain();
+  }
+}
+
+/** Hand libttsim the link messages that are due. */
+void DeliverLinkMsgs() {
+  for (auto &l : links) {
+    l->Deliver(lib, main_time);
+  }
+}
+
+/** Stop when a peer has terminated. */
+void CheckTerminated() {
+  if (have_pcie && SimbricksBaseIfInTerminated(&pcie_if.base)) {
+    exiting = true;
+  }
+  for (auto &l : links) {
+    if (l->terminated()) {
+      fprintf(stderr, "ttsim_bm: the chip on %s terminated\n",
+              l->name().c_str());
+      exiting = true;
+    }
+  }
+}
+
+/** Tell every peer chip that we are exiting, so it exits too. Registered with
+ * atexit, so it runs however we exit (but not when libttsim _Exit()s). Gives
+ * a peer that is not draining its queue a couple of seconds. */
+void TerminateLinks() {
+  static bool done = false;
+  if (done) {
+    return;
+  }
+  done = true;
+
+  double give_up = MonotonicSeconds() + 2.0;
+  for (auto &l : links) {
+    while (!l->terminated() && !l->TrySendTerminate(main_time)) {
+      if (MonotonicSeconds() > give_up) {
+        fprintf(stderr, "ttsim_bm: warning: could not tell the chip on %s "
+                "that we exit\n", l->name().c_str());
+        break;
+      }
+      for (auto &other : links) {
+        other->Discard();
+      }
+    }
   }
 }
 
@@ -344,31 +457,25 @@ void PollPcieAll() {
  * NOT drain `mmio_q` or run clocks: a libttsim call is on the stack. */
 void DmaPumpUntil(struct DmaSlot *slot) {
   while (!slot->done) {
-    while (SimbricksPcieIfD2HOutSync(&pcie_if, main_time)) {
-    }
+    OutSyncAll();
 
-    PollPcieAll();
+    PollAll();
     if (slot->done) {
       break;
     }
 
-    if (exiting) {
+    if (SimbricksBaseIfInTerminated(&pcie_if.base)) {
       /* We cannot unwind out of libttsim, and completing the transfer is now
-       * impossible, so stop here rather than letting it consume junk. */
+       * impossible, so stop here rather than letting it consume junk. (On
+       * SIGINT the transfer completes; RunLoop stops afterwards.) */
       fprintf(stderr,
               "ttsim_bm: peer terminated with a DMA in flight; exiting\n");
       exit(0);
     }
 
-    uint64_t next_ts;
-    if (is_sync) {
-      next_ts = NextSimbricksDeadline();
-      uint64_t cap = main_time + max_batch_clocks * ps_per_clock;
-      if (next_ts > cap) {
-        next_ts = cap;
-      }
-    } else {
-      next_ts = main_time + max_batch_clocks * ps_per_clock;
+    uint64_t next_ts = main_time + max_batch_clocks * ps_per_clock;
+    if (any_sync) {
+      next_ts = std::min(next_ts, NextSimbricksDeadline(false));
     }
     if (next_ts > main_time) {
       main_time = next_ts;
@@ -377,11 +484,11 @@ void DmaPumpUntil(struct DmaSlot *slot) {
 }
 
 void DmaMemRead(uint64_t paddr, void *dst, uint32_t size) {
-  if (!link_up) {
+  if (!have_pcie || !link_up) {
     fprintf(stderr,
-            "ttsim_bm: DMA read at paddr=0x%" PRIx64
-            " before the SimBricks link was established\n",
-            paddr);
+            "ttsim_bm: DMA read at paddr=0x%" PRIx64 " %s\n", paddr,
+            have_pcie ? "before the SimBricks link was established"
+                      : "on a chip without a host PCIe link");
     exit(1);
   }
 
@@ -408,11 +515,11 @@ void DmaMemRead(uint64_t paddr, void *dst, uint32_t size) {
 }
 
 void DmaMemWrite(uint64_t paddr, const void *src, uint32_t size) {
-  if (!link_up) {
+  if (!have_pcie || !link_up) {
     fprintf(stderr,
-            "ttsim_bm: DMA write at paddr=0x%" PRIx64
-            " before the SimBricks link was established\n",
-            paddr);
+            "ttsim_bm: DMA write at paddr=0x%" PRIx64 " %s\n", paddr,
+            have_pcie ? "before the SimBricks link was established"
+                      : "on a chip without a host PCIe link");
     exit(1);
   }
 
@@ -437,6 +544,69 @@ void DmaMemWrite(uint64_t paddr, const void *src, uint32_t size) {
 
     DmaPumpUntil(&slot);
     off += chunk;
+  }
+}
+
+/******************************************************************************/
+/* Eth: libttsim's sends to the chips at the far ends of the links */
+
+TTLink *LinkOfTile(uint32_t eth_tile, uint8_t *lane) {
+  if (!link_up || eth_tile >= kMaxEthTiles || tile_link[eth_tile] == nullptr) {
+    /* libttsim only sends on tiles with peers, and every peer has a link. */
+    fprintf(stderr, "ttsim_bm: eth send on eth%u, which has no link\n",
+            eth_tile);
+    exit(1);
+  }
+  *lane = tile_lane[eth_tile];
+  return tile_link[eth_tile];
+}
+
+/** Wait for room in `link`'s outgoing queue. Called from inside libttsim, so
+ * it only polls: the peer drains its incoming queues whatever its simulated
+ * time, so room comes even if the peer is itself waiting for us. */
+void WaitForLinkRoom(TTLink *link) {
+  OutSyncAll();
+  PollAll();
+  /* As with a DMA in flight: we cannot unwind out of libttsim. */
+  if (link->terminated()) {
+    fprintf(stderr, "ttsim_bm: the chip on %s terminated while we were "
+            "sending to it; exiting\n", link->name().c_str());
+    exit(0);
+  }
+  if (exiting) {
+    fprintf(stderr, "ttsim_bm: stopping while waiting to send on %s\n",
+            link->name().c_str());
+    exit(0);
+  }
+}
+
+void EthTxData(uint32_t eth_tile, uint32_t dest_addr, const void *src,
+               uint32_t size) {
+  uint8_t lane;
+  TTLink *link = LinkOfTile(eth_tile, &lane);
+  const uint8_t *p = static_cast<const uint8_t *>(src);
+  uint32_t max_chunk = link->max_data_chunk();
+  for (uint32_t off = 0; off < size;) {
+    uint32_t chunk = std::min(size - off, max_chunk);
+    if (!link->TrySendData(main_time, lane, dest_addr + off, p + off, chunk)) {
+      stat_link_waits++;
+      do {
+        WaitForLinkRoom(link);
+      } while (
+          !link->TrySendData(main_time, lane, dest_addr + off, p + off, chunk));
+    }
+    off += chunk;
+  }
+}
+
+void EthTxRegWr(uint32_t eth_tile, uint32_t dest_addr, uint32_t data) {
+  uint8_t lane;
+  TTLink *link = LinkOfTile(eth_tile, &lane);
+  if (!link->TrySendRegWr(main_time, lane, dest_addr, data)) {
+    stat_link_waits++;
+    do {
+      WaitForLinkRoom(link);
+    } while (!link->TrySendRegWr(main_time, lane, dest_addr, data));
   }
 }
 
@@ -498,18 +668,18 @@ void DrainDeferredMmio() {
  *
  * Synchronized, the batch runs to the deadline SimBricks computes: nothing can
  * need our attention before it, so stopping short would only add loop
- * iterations, and `max_batch_clocks` deliberately does not apply. Unsynchronized
- * there is no such horizon, and `max_batch_clocks` bounds how long an incoming
- * MMIO request may go unanswered.
+ * iterations, and `max_batch_clocks` deliberately does not apply. An
+ * unsynchronized interface has no such horizon, and `max_batch_clocks` bounds
+ * how long its incoming messages may go unhandled.
  *
  * A DMA inside libttsim_clock advances main_time on its own via DmaPumpUntil,
  * so the final assignment takes the later of the two rather than adding to it. */
 void RunClocks() {
   uint64_t start = main_time;
-  uint64_t n;
+  uint64_t n = UINT64_MAX;
 
-  if (is_sync) {
-    uint64_t deadline = NextSimbricksDeadline();
+  if (any_sync) {
+    uint64_t deadline = NextSimbricksDeadline(true);
     if (deadline <= main_time) {
       /* Already at the point where SimBricks needs us; the peer has to advance
        * before we may. Let the caller poll again. */
@@ -523,7 +693,8 @@ void RunClocks() {
       main_time = deadline;
       return;
     }
-  } else {
+  }
+  if (any_unsync && n > max_batch_clocks) {
     n = max_batch_clocks;
   }
 
@@ -550,7 +721,7 @@ double MonotonicSeconds() {
  * a flat total. */
 void ReportProgress() {
   static double last_t = 0.0;
-  static uint64_t last_clocks = 0, last_mmio = 0, last_dma = 0;
+  static uint64_t last_clocks = 0, last_mmio = 0, last_dma = 0, last_eth = 0;
 
   double now = MonotonicSeconds();
   if (last_t == 0.0) {
@@ -564,19 +735,27 @@ void ReportProgress() {
 
   uint64_t mmio = stat_mmio_reads + stat_mmio_writes;
   uint64_t dma = stat_dma_reads + stat_dma_writes;
+  uint64_t eth = 0;
+  for (auto &l : links) {
+    const TTLinkStats &st = l->stats();
+    eth += st.tx_data + st.tx_reg_wr + st.rx_data + st.rx_reg_wr;
+  }
 
   fprintf(stderr,
-          "ttsim_bm: %6.2f MHz  %8.0f mmio/s  %7.0f dma/s   "
-          "[dev %.3f ms, mmio %" PRIu64 ", dma %" PRIu64 "]\n",
+          "ttsim_bm: %6.2f MHz  %8.0f mmio/s  %7.0f dma/s  %7.0f eth/s   "
+          "[dev %.3f ms, mmio %" PRIu64 ", dma %" PRIu64 ", eth %" PRIu64
+          "]\n",
           static_cast<double>(stat_clocks - last_clocks) / dt / 1e6,
           static_cast<double>(mmio - last_mmio) / dt,
           static_cast<double>(dma - last_dma) / dt,
-          static_cast<double>(main_time) / 1e9, mmio, dma);
+          static_cast<double>(eth - last_eth) / dt,
+          static_cast<double>(main_time) / 1e9, mmio, dma, eth);
 
   last_t = now;
   last_clocks = stat_clocks;
   last_mmio = mmio;
   last_dma = dma;
+  last_eth = eth;
 }
 
 /******************************************************************************/
@@ -585,11 +764,15 @@ void ReportProgress() {
 void RunLoop() {
   uint32_t tick = 0;
   while (!exiting) {
-    while (SimbricksPcieIfD2HOutSync(&pcie_if, main_time)) {
-    }
+    OutSyncAll();
 
-    PollPcieAll();
+    PollAll();
+    CheckTerminated();
+    if (exiting) {
+      break;
+    }
     DrainDeferredMmio();
+    DeliverLinkMsgs();
     RunClocks();
 
     /* Amortized: an iteration is only a few microseconds, and clock_gettime
@@ -597,11 +780,14 @@ void RunLoop() {
     if (progress_interval > 0.0 && (++tick & 0xFFF) == 0) {
       ReportProgress();
     }
-
-    if (SimbricksBaseIfInTerminated(&pcie_if.base)) {
-      exiting = true;
-    }
   }
+}
+
+/** SIGINT is how the SimBricks runner first asks a simulator to stop: stop at
+ * the next loop iteration, so the peer chips are told and the stats printed.
+ * SIGTERM, its fallback, keeps its default action. */
+void StopOnSigint(int) {
+  exiting = 1;
 }
 
 /******************************************************************************/
@@ -658,40 +844,133 @@ bool SetupIntro(struct SimbricksProtoPcieDevIntro *di) {
   return true;
 }
 
-bool InitSimBricks(const char *url, struct SimbricksProtoPcieDevIntro *di) {
-  /* SimbricksParametersEstablish starts from the params already in the base
-   * interface and overrides them with what the url specifies. */
-  SimbricksPcieIfDefaultParams(&pcie_if.base.params);
+/** Check the --link cables against the topology, and map each eth tile to its
+ * cable and lane. Every eth tile with a peer needs a cable, every lane of a
+ * cable needs a peer, and all lanes of a cable go to one chip. */
+bool SetupLinks(const ChipTopology &topo) {
+  for (auto &l : links) {
+    const std::vector<uint32_t> &tiles = l->tiles();
+    for (size_t lane = 0; lane < tiles.size(); lane++) {
+      uint32_t tile = tiles[lane];
+      const EthPeerArgs &peer = topo.peers[tile];
+      if (!peer.connected) {
+        fprintf(stderr, "ttsim_bm: %s: the topology has no peer for eth%u\n",
+                l->name().c_str(), tile);
+        return false;
+      }
+      if (tile_link[tile] != nullptr) {
+        fprintf(stderr, "ttsim_bm: eth%u is on both %s and %s\n", tile,
+                tile_link[tile]->name().c_str(), l->name().c_str());
+        return false;
+      }
+      const EthPeerArgs &first = topo.peers[tiles[0]];
+      if (peer.remote_chip_id != first.remote_chip_id) {
+        fprintf(stderr,
+                "ttsim_bm: %s: the topology links eth%u to chip %u but eth%u "
+                "to chip %u; a cable goes to one chip\n",
+                l->name().c_str(), tiles[0], first.remote_chip_id, tile,
+                peer.remote_chip_id);
+        return false;
+      }
+      tile_link[tile] = l.get();
+      tile_lane[tile] = static_cast<uint8_t>(lane);
+    }
+  }
+  for (uint32_t tile = 0; tile < kMaxEthTiles; tile++) {
+    if (topo.peers[tile].connected && tile_link[tile] == nullptr) {
+      fprintf(stderr,
+              "ttsim_bm: the topology links eth%u to chip %u, but no --link "
+              "has eth%u\n",
+              tile, topo.peers[tile].remote_chip_id, tile);
+      return false;
+    }
+  }
+  return true;
+}
+
+/** Establish the PCIe interface (if any) and the links, all at once: a single
+ * shared memory pool, and no interface waits for another to come up. Then check
+ * that each link goes where the topology says. */
+bool InitSimBricks(const std::string &pcie_url,
+                   struct SimbricksProtoPcieDevIntro *di,
+                   const ChipTopology &topo) {
+  std::vector<struct SimBricksBaseIfEstablishData> estd;
+  std::vector<const char *> urls;
 
   struct SimbricksProtoPcieHostIntro host_intro;
-  struct SimBricksBaseIfEstablishData estd;
-  memset(&estd, 0, sizeof(estd));
-  estd.base_if = &pcie_if.base;
-  estd.tx_intro = di;
-  estd.tx_intro_len = sizeof(*di);
-  estd.rx_intro = &host_intro;
-  estd.rx_intro_len = sizeof(host_intro);
+  if (have_pcie) {
+    /* SimbricksParametersEstablish starts from the params already in the base
+     * interface and overrides them with what the url specifies. */
+    SimbricksPcieIfDefaultParams(&pcie_if.base.params);
 
-  if (SimbricksParametersEstablish(&estd, &url, 1, &shm_pool, nullptr) != 0) {
-    fprintf(stderr, "ttsim_bm: SimbricksParametersEstablish failed for '%s'\n",
-            url);
+    struct SimBricksBaseIfEstablishData d;
+    memset(&d, 0, sizeof(d));
+    d.base_if = &pcie_if.base;
+    d.tx_intro = di;
+    d.tx_intro_len = sizeof(*di);
+    d.rx_intro = &host_intro;
+    d.rx_intro_len = sizeof(host_intro);
+    estd.push_back(d);
+    urls.push_back(pcie_url.c_str());
+  }
+  size_t first_link = estd.size();
+  for (auto &l : links) {
+    struct SimBricksBaseIfEstablishData d;
+    l->PrepareEstablish(topo, di->pci_device_id, &d);
+    estd.push_back(d);
+    urls.push_back(l->url().c_str());
+  }
+
+  if (SimbricksParametersEstablish(estd.data(), urls.data(), estd.size(),
+                                   &shm_pool, nullptr) != 0) {
+    fprintf(stderr, "ttsim_bm: establishing the SimBricks interfaces failed\n");
+    return false;
+  }
+  /* From here on, exiting tells the peer chips, so a chip that refuses a link
+   * below does not leave the far end waiting. */
+  atexit(TerminateLinks);
+
+  bool ok = true;
+  for (size_t i = 0; i < links.size(); i++) {
+    std::string err;
+    if (!links[i]->CheckPeer(di->pci_device_id,
+                             estd[first_link + i].rx_intro_len, &err)) {
+      fprintf(stderr, "ttsim_bm: %s\n", err.c_str());
+      ok = false;
+    }
+  }
+  if (!ok) {
     return false;
   }
 
-  is_sync = SimbricksBaseIfSyncEnabled(&pcie_if.base);
+  if (have_pcie) {
+    is_sync = SimbricksBaseIfSyncEnabled(&pcie_if.base);
+    (is_sync ? any_sync : any_unsync) = true;
 
-  /* Cap DMA sub-operations at what actually fits in a message payload. */
-  size_t payload = SimbricksPcieIfD2HOutMsgLen(&pcie_if) -
-                   sizeof(struct SimbricksProtoPcieD2HWrite);
-  if (payload < max_dma_chunk) {
-    max_dma_chunk = static_cast<uint32_t>(payload);
+    /* Cap DMA sub-operations at what actually fits in a message payload. */
+    size_t payload = SimbricksPcieIfD2HOutMsgLen(&pcie_if) -
+                     sizeof(struct SimbricksProtoPcieD2HWrite);
+    if (payload < max_dma_chunk) {
+      max_dma_chunk = static_cast<uint32_t>(payload);
+    }
+
+    fprintf(stderr,
+            "ttsim_bm: PCIe link up (sync=%s, latency=%" PRIu64
+            " ps, sync_interval=%" PRIu64 " ps, max dma chunk=%u B)\n",
+            is_sync ? "on" : "off", pcie_if.base.params.link_latency,
+            pcie_if.base.params.sync_interval, max_dma_chunk);
   }
-
-  fprintf(stderr,
-          "ttsim_bm: link up (sync=%s, latency=%" PRIu64
-          " ps, sync_interval=%" PRIu64 " ps, max dma chunk=%u B)\n",
-          is_sync ? "on" : "off", pcie_if.base.params.link_latency,
-          pcie_if.base.params.sync_interval, max_dma_chunk);
+  for (size_t i = 0; i < links.size(); i++) {
+    TTLink &l = *links[i];
+    (l.sync() ? any_sync : any_unsync) = true;
+    const struct SimbricksBaseIf *b = estd[first_link + i].base_if;
+    const EthPeerArgs &p = topo.peers[l.tiles()[0]];
+    fprintf(stderr,
+            "ttsim_bm: %s up to chip %u (sync=%s, latency=%" PRIu64
+            " ps, sync_interval=%" PRIu64 " ps)\n",
+            l.name().c_str(), p.remote_chip_id, l.sync() ? "on" : "off",
+            b->params.link_latency, b->params.sync_interval);
+  }
   return true;
 }
 
@@ -699,8 +978,10 @@ bool InitSimBricks(const char *url, struct SimbricksProtoPcieDevIntro *di) {
 /* Entry point */
 
 struct Options {
-  std::string url;
+  std::string url; /* empty: no host PCIe link */
   std::string lib_path;
+  std::string topology_path;
+  std::vector<std::string> link_specs;
   uint64_t start_tick = 0;
   uint64_t clock_freq_mhz = 1000;
 };
@@ -713,8 +994,12 @@ const char kPositionalHelp[] =
     "  PCI-PARAMS-URL            SimBricks PCIe interface parameters, e.g.\n"
     "                            listen:<sock>:<shm>:sync=<bool>:latency=<ps>"
     ":sync_interval=<ps>\n"
+    "                            Optional with --link: a chip without a host "
+    "link\n"
     "  START-TICK                Initial simulation time in picoseconds "
-    "(default: 0)\n";
+    "(default: 0);\n"
+    "                            without PCI-PARAMS-URL, give it as "
+    "--start-tick\n";
 
 /** Parse the command line into `o` and the tuning globals. --help prints the
  * help text and exits; an error prints a diagnostic and the help text to stderr
@@ -722,7 +1007,7 @@ const char kPositionalHelp[] =
 bool ParseOptions(int argc, char *argv[], struct Options *o) {
   cxxopts::Options options("simb_ttsim_bm",
                            "SimBricks PCIe adapter for Tenstorrent's ttsim.");
-  options.positional_help("PCI-PARAMS-URL [START-TICK]");
+  options.positional_help("[PCI-PARAMS-URL [START-TICK]]");
 
   // clang-format off
   options.add_options()
@@ -736,6 +1021,13 @@ bool ParseOptions(int argc, char *argv[], struct Options *o) {
        cxxopts::value<uint64_t>(), "N")
       ("progress-secs", "Seconds between progress lines, 0 to disable",
        cxxopts::value<double>()->default_value("10"), "S")
+      ("topology", "The chip's identity and eth peers, for a topology-free "
+       "libttsim build (wh_dist, bh_dist)", cxxopts::value<std::string>(),
+       "FILE")
+      ("link", "An eth cable to another chip: this chip's eth tiles on it in "
+       "lane order, and its SimBricks parameters, e.g. 8,9=listen:<sock>:<shm>"
+       ". Repeatable; needs --topology",
+       cxxopts::value<std::string>(), "TILES=URL")
       ("h,help", "Print this help and exit");
   options.add_options("positional")
       ("url", "", cxxopts::value<std::string>())
@@ -752,14 +1044,28 @@ bool ParseOptions(int argc, char *argv[], struct Options *o) {
       exit(0);
     }
 
+    /* cxxopts keeps only the last value of a repeated option. */
+    for (const cxxopts::KeyValue &kv : r.arguments()) {
+      if (kv.key() == "link") {
+        o->link_specs.push_back(kv.value());
+      }
+    }
+
     if (!r.unmatched().empty()) {
       error = "unexpected argument '" + r.unmatched().front() + "'";
-    } else if (!r.count("url")) {
-      error = "a PCI parameters url is required";
+    } else if (!r.count("url") && o->link_specs.empty()) {
+      error = "a PCI parameters url or a --link is required";
+    } else if (!o->link_specs.empty() && !r.count("topology")) {
+      error = "--link needs --topology";
     } else if (!r.count("lib")) {
       error = "--lib is required";
     } else {
-      o->url = r["url"].as<std::string>();
+      if (r.count("url")) {
+        o->url = r["url"].as<std::string>();
+      }
+      if (r.count("topology")) {
+        o->topology_path = r["topology"].as<std::string>();
+      }
       o->lib_path = r["lib"].as<std::string>();
       o->start_tick = r["start-tick"].as<uint64_t>();
       o->clock_freq_mhz = r["clock-freq-mhz"].as<uint64_t>();
@@ -804,25 +1110,76 @@ int main(int argc, char *argv[]) {
   }
   main_time = opts.start_tick;
 
+  have_pcie = !opts.url.empty();
+
   if (!LibTtsimLoad(&lib, opts.lib_path.c_str())) {
     return 1;
   }
 
-  /* Order is mandated by the ABI: callbacks must be installed before init, and
-   * config space may only be read once the simulator is running. */
+  /* Whether the build is topology-free is libttsim's to check: it refuses a
+   * topology for a compiled-in system, and init without one. */
+  bool runtime_topology = !opts.topology_path.empty();
+  ChipTopology topo;
+  memset(&topo, 0, sizeof(topo));
+  if (runtime_topology && !LibTtsimHasTopologyApi(&lib)) {
+    fprintf(stderr,
+            "ttsim_bm: --topology needs a topology-free build (wh_dist, "
+            "bh_dist), but '%s' predates them\n",
+            opts.lib_path.c_str());
+    return 1;
+  }
+  if (runtime_topology) {
+    std::string err;
+    if (!ParseTopologyFile(opts.topology_path.c_str(), &topo, &err)) {
+      fprintf(stderr, "ttsim_bm: %s\n", err.c_str());
+      return 1;
+    }
+    if (have_pcie && !topo.identity.pcie) {
+      fprintf(stderr,
+              "ttsim_bm: the topology says chip %u has no host PCIe link, but "
+              "a PCI parameters url was given\n",
+              topo.identity.chip_id);
+      return 1;
+    }
+  }
+
+  for (const std::string &spec : opts.link_specs) {
+    std::unique_ptr<TTLink> l(new TTLink());
+    std::string err;
+    if (!TTLink::Parse(spec, l.get(), &err)) {
+      fprintf(stderr, "ttsim_bm: %s\n", err.c_str());
+      return 1;
+    }
+    links.push_back(std::move(l));
+  }
+
+  /* Order is mandated by the ABI: topology and callbacks must be set before
+   * init, and config space may only be read once the simulator is running.
+   * libttsim checks the topology's values; SetupLinks the cables against it. */
+  if (runtime_topology) {
+    ApplyTopology(lib, topo);
+    lib.set_eth_callbacks(EthTxData, EthTxRegWr);
+    if (!SetupLinks(topo)) {
+      return 1;
+    }
+  }
   lib.set_pci_dma_mem_callbacks(DmaMemRead, DmaMemWrite);
   lib.init();
 
+  /* Without a host link, the intro still provides the PCI device id the links
+   * check. */
   struct SimbricksProtoPcieDevIntro di;
   if (!SetupIntro(&di)) {
     return 1;
   }
-  if (!InitSimBricks(opts.url.c_str(), &di)) {
+  if (!InitSimBricks(opts.url, &di, topo)) {
     return 1;
   }
   link_up = true;
+  signal(SIGINT, StopOnSigint);
 
   RunLoop();
+  TerminateLinks();
 
   fprintf(stderr,
           "ttsim_bm: MMIO READS = %" PRIu64 "\n"
@@ -833,6 +1190,19 @@ int main(int argc, char *argv[]) {
           "ttsim_bm: final time = %" PRIu64 " ps\n",
           stat_mmio_reads, stat_mmio_writes, stat_mmio_writes_posted,
           stat_dma_reads, stat_dma_writes, stat_clocks, main_time);
+  for (auto &l : links) {
+    const TTLinkStats &st = l->stats();
+    fprintf(stderr,
+            "ttsim_bm: %s: TX %" PRIu64 " data (%" PRIu64 " B), %" PRIu64
+            " reg writes; RX %" PRIu64 " data (%" PRIu64 " B), %" PRIu64
+            " reg writes\n",
+            l->name().c_str(), st.tx_data, st.tx_data_bytes, st.tx_reg_wr,
+            st.rx_data, st.rx_data_bytes, st.rx_reg_wr);
+  }
+  if (!links.empty()) {
+    fprintf(stderr, "ttsim_bm: ETH SENDS WAITING FOR QUEUE ROOM = %" PRIu64
+            "\n", stat_link_waits);
+  }
 
   lib.exit();
   LibTtsimUnload(&lib);

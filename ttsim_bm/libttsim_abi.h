@@ -25,8 +25,8 @@
  * Runtime binding to Tenstorrent's libttsim.so.
  *
  * The library is loaded with dlopen rather than linked, so one adapter binary
- * serves every chip build (wh, bh, wh_x2, ...). The ABI is specified in
- * ttsim/docs/libttsim_api.md; only the ten libttsim_* symbols are exported.
+ * serves every chip build (wh, bh, wh_x2, wh_dist, ...). The ABI is specified
+ * in ttsim/docs/libttsim_api.md.
  *
  * Two properties of the library shape everything built on top of this shim:
  *   - it is a process-wide singleton and is NOT reentrant, so every entry point
@@ -59,8 +59,33 @@ struct LibTtsim {
   void (*tile_wr_bytes)(uint32_t x, uint32_t y, uint64_t addr, const void *src,
                         uint32_t size);
 
+  /* Runtime topology. Every current build exports these, but only a
+   * topology-free build (wh_dist, bh_dist) accepts the calls, and it requires
+   * them. Null in libraries older than the API; all five or none. */
+  void (*set_chip_identity)(uint32_t chip_id, uint64_t board_id,
+                            uint32_t asic_location, uint32_t harvesting_mask,
+                            uint32_t pcie, uint32_t pcie_usage, uint32_t mesh_x,
+                            uint32_t mesh_y, uint32_t routing_disabled);
+  void (*set_eth_peer)(uint32_t eth_tile, uint32_t remote_chip_id,
+                       uint32_t remote_eth_tile, uint64_t remote_board_id,
+                       uint32_t remote_asic_location, uint32_t remote_mesh_x,
+                       uint32_t remote_mesh_y, uint32_t remote_pcie,
+                       uint32_t remote_logical_eth_id);
+  void (*set_eth_callbacks)(
+      void (*tx_data)(uint32_t eth_tile, uint32_t dest_addr, const void *src,
+                      uint32_t size),
+      void (*tx_reg_wr)(uint32_t eth_tile, uint32_t dest_addr, uint32_t data));
+  void (*eth_rx_data)(uint32_t eth_tile, uint32_t dest_addr, const void *src,
+                      uint32_t size);
+  void (*eth_rx_reg_wr)(uint32_t eth_tile, uint32_t dest_addr, uint32_t data);
+
   void *handle;
 };
+
+/** Whether the library has the runtime topology API. */
+static inline bool LibTtsimHasTopologyApi(const struct LibTtsim *lib) {
+  return lib->set_chip_identity != nullptr;
+}
 
 /** dlopen `path` and resolve the entry points. Returns false and prints the
  * reason on failure. */

@@ -19,6 +19,7 @@
 # TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
 # SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
+from .cards import TTSimCardChipSim, create_chip_sims
 from .ttsim import TTSimDevSim
 
-__all__ = ["TTSimDevSim"]
+__all__ = ["TTSimCardChipSim", "TTSimDevSim", "create_chip_sims"]
